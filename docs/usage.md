@@ -44,11 +44,11 @@ Use `codex-tern --agent omp` to start a session or `codex-tern --agent omp --res
 
 Drag the sidebar divider to choose its width. The proportion is saved globally in your Tern profile and shared by all projects and windows. New windows and reopened sidebars use that proportion, including after a restart. Resizing the whole window preserves your choice. Before your first adjustment, new sidebars use a comfortable default width.
 
-Right-click a session in the sidebar and choose **Delete session** to remove it from the list by moving it to Codex's archive. Running tasks, pending questions, queued messages and unsent drafts prevent deletion; choosing the action explains why it is unavailable. Deleting the selected session returns to an existing neighbour when available. Empty conversations stay out of history until their first message.
+Right-click a session in the sidebar and choose **Archive session** to hide it from the list while keeping its history. Running tasks, pending questions, queued messages, unsent drafts and writer locks disable archiving. Archiving the selected session opens an available neighbour, skipping the reserved Weixin Chief. If no neighbour remains, it opens a blank conversation. Empty conversations stay out of history until their first message.
 
-The same right-click menu has **Rename session**. Enter a name and press **Enter** or **Save name**; **Esc** cancels. You can rename a background or running session without switching to it. Saved names appear in both the sidebar and history picker and persist in Codex. A rejected name keeps the dialog open with the error and leaves the stored title unchanged.
+The Codex context menu also has **Rename session**. Enter a name and press **Enter** or **Save name**; **Esc** cancels. You can rename a background or running session without switching to it. Saved names appear in both the sidebar and history picker and persist in Codex. A rejected name keeps the dialog open with the error and leaves the stored title unchanged.
 
-Use the star on an omp row to pin or unpin it. Both engines sort pinned sessions first. Use **Archive session** on an omp row to hide it while keeping its saved conversation. **Archived omp sessions** expands a list with a **Restore session** button for each entry. Restoring returns the same session ID and its previous pin to the active list. Finish active work, answer any pending prompt and clear the draft before archiving.
+**Archived omp sessions** expands a list with a **Restore session** button for each entry. Restoring returns the same session ID, history and pin state to the active list.
 
 Sessions sort by last conversation activity, newest first. Sending a message or completing a task moves that session up, including background tasks. Opening an old session alone does not move it to the top. Refresh and pagination preserve this activity order.
 
@@ -99,8 +99,6 @@ The conversation uses right-aligned user messages and a hover action to fork a r
 
 The client and sidebar use Tern's configured font family, font size and line metrics. Change them in Tern settings; no separate client font setting is required. The caret uses the same line metric as the input text.
 
-Each session row has a small **×** button to archive it. Running tasks, pending questions, queues, unsent drafts and sessions locked by another client remain protected. Archiving the selected session opens an available ordinary neighbour, skipping the reserved Weixin Chief; when none remains, it creates a blank conversation.
-
 ## Files and writing
 
 Assistant `codex-file-citation` directives render as clickable local file links, including in restored conversations and streaming replies. File names can contain Chinese, spaces and punctuation. Code examples keep the literal directive.
@@ -121,7 +119,7 @@ Type `/` in the message composer to see commands. `/help` lists them. `/exit` an
 
 Use `/skills [search]` or type `$` to find enabled skills for the current workspace. The picker shows backend paths to distinguish identical names. Selecting a skill inserts `$name` and binds its exact path; sending includes both the original text and the structured skill input. Drafts, queued messages and uncertain-send recovery preserve that binding along with attachments. A fresh lookup detects new skills; unavailable or ambiguous selected skills leave the message intact for correction. **Refresh skills** scans again. Scan errors appear in the picker. Queued/retried messages use their saved skill inputs.
 
-Click **☆** beside a session to pin it; **★** marks a pinned session and removes the pin when clicked. Pinned sessions appear first, with the existing activity order preserved inside both groups. Pins persist as local preferences alongside language and default model. A session open in another client can be pinned without taking its writer lock. The adjacent **×** still archives the session; archived entries remain hidden even if previously pinned.
+Right-click a Codex or omp session and choose **Pin session** or **Unpin session**. The sidebar puts pinned sessions from both engines first and preserves activity order within each group. Pins are saved locally. You can pin a Codex session open in another client without taking its writer lock.
 
 This update changes the retained controller and draft format. Existing clients need one restart after their current tasks finish; window reload alone cannot enable it. Run `tern plugin reload` to load updated sidebar controls. Building does not restart or interrupt an existing client.
 

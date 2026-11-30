@@ -7,7 +7,7 @@
 ## 实现与边界
 
 - `tern-plugin/plugin.toml` 注册 host 入口和非独立菜单项的 sessions block，仍保留原窗口入口、TOC 及样式。
-- `sessions-view.luau` 提取原列表视图，保留每行节点 key、状态优先级、颜色、可访问名称、标题效果、菜单、置顶和归档控件；每行仅一个 8×8 灯。只有 working 行随 host 相位加减 dim class，opacity 在 1/0.2 间变化。
+- `sessions-view.luau` 渲染列表，保留每行的节点 key、状态优先级、颜色、可访问名称和标题效果。置顶与归档由右键菜单提供。每行有一个 8×8 状态灯，只有运行中的会话随 host 相位切换 dim class，透明度在 1 和 0.2 间变化。
 - `session-beat.luau` 为全部会话侧栏共用一个 host timer。回调修改相位并通过 `BlockCx:render()` 更新实际视图；没有灯光用的 window Lua timer 或 CSS animation。晚到跳过错过的相位，不补发积压回调。没有 working 行即取消灯计时器。
 - `host.luau` 保存目标 client pane 与列表快照，接收 `sync` block 事件，计算是否存在 working 行并启停节拍；重载恢复状态但加入当前相位。可选 `CT_SESSION_LIGHT_TRACE=1` 记录 tick/view/render_return/sync/cancel。
 - `window.luau` 继续使用已有 bridge 获取真实客户端列表，保留业务轮询、宽度偏好、导航确认、锁定检查及 TOC；将快照通过 `cx.session:event` 交给 host block，不声称 host 能直接改 canvas。host 点击经 `BlockCx:open` 的窗口 link route 回到原动作处理，重新检查最新状态；内部路由总被消费，不交给外部 URL handler。实测导航、置顶、重命名、归档均经过此路径。

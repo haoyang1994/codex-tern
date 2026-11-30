@@ -62,16 +62,17 @@ function pass(name) { results.push(name); console.log(`PASS ${name}`); }
 const panel = '[data-role="codex-tern.sessions"]';
 const row = title => `[data-role="codex-tern.sessions.item"][title="${title}"]`;
 const selected = '[data-role="codex-tern.sessions.item"][data-mark="pick"]';
-const deleteAction = '[role="menu"] > [role="menuitem"]:nth-child(2)';
-async function openDeleteMenu(title) {
+const archiveAction = '[role="menu"] > [role="menuitem"]:nth-child(3)';
+async function openArchiveMenu(title) {
+  await wait(() => !tree('[role="menu"] [role="menuitem"]').length, 'previous menu dismissed');
   const current = tree(selected)[0]?.title;
   click(`${row(title)} right`);
-  await wait(() => text(deleteAction) === 'Delete session', 'session context menu');
+  await wait(() => text(archiveAction) === 'Archive session', 'session context menu');
   assert.equal(tree(selected)[0]?.title, current, 'opening a context menu does not select its session');
 }
-async function remove(title) {
-  await openDeleteMenu(title);
-  click(deleteAction);
+async function archive(title) {
+  await openArchiveMenu(title);
+  click(archiveAction);
 }
 function assertComposerLayout(label) {
   const line = tree('[data-role="omp.composer.line"]')[0]?.rect;
@@ -110,7 +111,7 @@ try {
   assert.equal(ctl('state').panes.length, 3);
   assert.ok(!text(panel).includes('EXCLUDED_OTHER_FOLDER'));
   assert.equal(tree('[data-role="codex-tern.sessions.time"]').length, 0);
-  assert.equal(tree('[data-role="codex-tern.sessions.delete"]').length, 0, 'session rows have no trailing delete icon');
+  assert.equal(tree('[data-role="codex-tern.sessions.item"] button').length, 0, 'session rows have no inline actions');
   assert.match(tree('[data-role="codex-tern.sessions.title"]')[0].title, /\d{2}:\d{2}/);
   assert.ok(tree('[data-role="codex-tern.sessions.item"]').every(n => n.rect[3] <= 34));
   assert.equal(tree('[data-role="omp.composer.dictation"]').length, 0);
@@ -187,8 +188,10 @@ try {
   click(row('Saved session 6')); await pause(200);
   assert.ok(text(selected).includes('QA session 1'));
   assert.ok(!text(panel).includes('active writer'));
-  await remove('Saved session 6');
-  await wait(() => text('.toast').includes('open in another client'), 'locked session deletion explanation');
+  await openArchiveMenu('Saved session 6');
+  assert.equal(tree(archiveAction + '.dis').length, 1, 'writer lock disables Archive');
+  click(archiveAction);
+  key('Escape');
   assert.equal(tree(row('Saved session 6')).length, 1, 'the menu cannot delete a locked session');
   occupied.release();
   await wait(() => tree(`${row('Saved session 6')} [data-role="codex-tern.sessions.lock"]`).length === 0, 'released session unlocks');
@@ -388,21 +391,23 @@ try {
   pass('sidebar new session selects a blank conversation in the same project and preserves the original task and drafts');
 
   const currentBeforeDelete = tree(selected)[0].title;
-  await remove('Saved session 7');
-  await wait(() => text('.toast').includes('Finish this session'), 'draft deletion explanation');
+  await openArchiveMenu('Saved session 7');
+  assert.equal(tree(archiveAction + '.dis').length, 1, 'unsent draft disables Archive');
+  click(archiveAction);
+  key('Escape');
   assert.equal(tree(selected)[0].title, currentBeforeDelete);
   assert.equal(tree(row('Saved session 7')).length, 1, 'a background draft cannot be deleted');
-  await openDeleteMenu('Saved session 1');
+  await openArchiveMenu('Saved session 1');
   ctl('wait 400');
   ctl('shot sessions-context-menu');
-  click(deleteAction);
+  click(archiveAction);
   await wait(() => tree(row('Saved session 1')).length === 0, 'inactive row removed');
   assert.equal(tree(selected)[0].title, currentBeforeDelete, 'delete never activates the row');
   assert.ok(text('.sf-ed-text').includes('draft in new session'));
-  pass('delete archives a background session without selecting it, and protects unsent drafts');
+  pass('the archive menu hides a background session without selecting it, and protects unsent drafts');
   key('Meta+a'); key('Backspace');
   await wait(() => !text('.sf-ed-text').includes('draft in new session'), 'draft cleared before deletion');
-  await remove(currentBeforeDelete);
+  await archive(currentBeforeDelete);
   await wait(() => tree(row(currentBeforeDelete)).length === 0, 'selected session removed');
   await wait(() => tree(selected).length === 1 && beforeNew.includes(tree(selected)[0].title), 'existing neighbour selected');
   assert.ok(!text('.sf-ed-text').includes('draft in new session'));
@@ -410,10 +415,8 @@ try {
   assert.equal(tree(row(currentBeforeDelete)).length, 0);
   assert.equal(tree(row('Saved session 1')).length, 0);
   ctl('shot sessions-compact-delete');
-  pass('delete of the selected session returns to an existing conversation and archived rows stay removed after refresh');
+  pass('archiving the selected session returns to an existing conversation and archived rows stay removed after refresh');
 
-  // The disabled-delete explanation can cover the footer until its toast ends.
-  ctl('wait 6000');
   click('[data-role="omp.status.path"]');
   await wait(() => tree('[data-role="ct.dialog.workspace"]').length === 1, 'workspace dialog');
   key('Meta+a'); type(resolve(root, 'test/fixtures')); key('Enter');
@@ -428,7 +431,7 @@ try {
   await wait(() => tree(row('First message in this folder')).length === 1, 'first accepted message adds the session');
   await wait(() => text('[data-role="omp.assistant"]').includes('QA_REPLY'), 'first message completes');
   await wait(() => tree('[data-role="codex-tern.sessions.running"]').length === 0, 'completed first session can be deleted');
-  await remove('First message in this folder');
+  await archive('First message in this folder');
   await wait(() => tree('[data-role="codex-tern.sessions.item"]').length === 0 && tree('[data-role="omp.welcome"]').length === 1, 'deleting the only selected session leaves a hidden blank conversation');
   type('Second message in this folder'); key('Enter');
   await wait(() => tree(row('Second message in this folder')).length === 1 && text('[data-role="omp.assistant"]').includes('QA_REPLY'), 'replacement accepts a first message');
@@ -437,7 +440,7 @@ try {
   key('Enter');
   await wait(() => tree('[data-role="omp.welcome"]').length === 1, 'new blank conversation');
   assert.equal(tree('[data-role="codex-tern.sessions.item"]').length, 1, 'a new blank session adds no row');
-  await remove('Second message in this folder');
+  await archive('Second message in this folder');
   await wait(() => tree('[data-role="codex-tern.sessions.item"]').length === 0, 'last saved session deleted');
   ctl('plugins run plugin.codex-tern.sessions'); await pause(800);
   assert.equal(tree('[data-role="codex-tern.sessions.item"]').length, 0, 'deleting and refreshing leaves no replacement row');

@@ -351,19 +351,15 @@ local function session_action(ev, cx)
   if ev.act == "omp-archives" and state then
     entry.showArchived = not entry.showArchived
     paint(cx, ev.pane, entry, state.snapshot)
-  elseif ev.act == "omp-archive-disabled" then
-    cx:toast("info", t("Finish this session’s task, pending input and draft before archiving."))
   elseif state and state.snapshot.ompAvailable and ev.value and
-    (ev.act == "omp-resume" or ev.act == "omp-pin" or ev.act == "omp-archive" or ev.act == "omp-restore") then
+    (ev.act == "omp-resume" or ev.act == "omp-restore") then
     local restoring = ev.act == "omp-restore"
     local rows = if restoring then state.snapshot.ompArchived else state.snapshot.rows
     for _, row in rows or {} do
       if row.id == ev.value and (restoring or row.source == "omp") then
-        if ev.act == "omp-archive" and not row.canArchive then
-          cx:toast("info", t("Finish this session’s task, pending input and draft before archiving."))
-        elseif not state.snapshot.selecting then
+        if not state.snapshot.selecting then
           send(cx, entry.target, ev.act, row.id)
-          if ev.act == "omp-resume" or ev.act == "omp-archive" then cx.layout:focus(entry.target) end
+          if ev.act == "omp-resume" then cx.layout:focus(entry.target) end
           poll(true)
         end
         break
@@ -389,59 +385,49 @@ local function session_action(ev, cx)
         poll(true)
       end
     end
-  elseif ev.act == "pin" and ev.value then
-    if state and state.snapshot.pinProtocol == 1 then
-      for _, row in state.snapshot.rows do
-        if row.source ~= "omp" and row.id == ev.value then send(cx, entry.target, "pin", row.id); poll(true); break end
+  elseif state and (ev.act == "session-rename" or ev.act == "session-pin" or ev.act == "session-archive") then
+    local snapshot = state.snapshot
+    for _, row in snapshot.rows do
+      local isOmp = row.source == "omp"
+      local prefix = if isOmp then "main.sessions.omp:" else "main.sessions.codex:"
+      -- Tern sends the menu item's act and the originating keyed node.
+      if ev.node ~= prefix .. row.id then continue end
+      if isOmp and (not snapshot.ompAvailable or snapshot.selecting) then break end
+      if ev.act == "session-pin" then
+        if snapshot.pinProtocol == 1 then
+          send(cx, entry.target, if isOmp then "omp-pin" else "pin", row.id)
+          poll(true)
+        end
+      elseif ev.act == "session-archive" then
+        if snapshot.archiveProtocol == 1 then
+          if row.locked then
+            cx:toast("info", t("This session is open in another client."))
+          elseif snapshot.selecting or not row.canArchive then
+            cx:toast("info", t("Finish this session's task, answers, queue and draft before archiving."))
+          else
+            send(cx, entry.target, if isOmp then "omp-archive" else "archive", row.id)
+            cx.layout:focus(entry.target)
+            poll(true)
+          end
+        end
+      elseif not isOmp then
+        if snapshot.renameProtocol ~= 1 then
+          cx:toast("info", "Exit the Codex client with Ctrl+Q, then run codex-tern again to enable renaming sessions.")
+        elseif not snapshot.canSwitch then
+          cx:toast("info", t("Wait for the Codex session to finish connecting."))
+        else
+          send(cx, entry.target, "rename", row.id)
+          cx.layout:focus(entry.target)
+          poll(true)
+        end
       end
+      break
     end
   elseif ev.act == "new" and entry.snapshot then
     choose_engine(cx, entry, entry.snapshot)
   elseif ev.act == "refresh" then
     if state then send(cx, entry.target, "refresh") end
     poll(true)
-  elseif (ev.act == "Rename session" or ev.act == t("Rename session")) then
-    if state then
-      for _, row in state.snapshot.rows do
-        if ev.node == "main.sessions.codex:" .. row.id then
-          if state.snapshot.renameProtocol ~= 1 then
-            cx:toast("info", "Exit the Codex client with Ctrl+Q, then run codex-tern again to enable renaming sessions.")
-          elseif not state.snapshot.canSwitch then
-            cx:toast("info", t("Wait for the Codex session to finish connecting."))
-          else
-            send(cx, entry.target, "rename", row.id)
-            cx.layout:focus(entry.target)
-            poll(true)
-          end
-          break
-        end
-      end
-    end
-  elseif (ev.act == "Delete session" or ev.act == t("Delete session")) or (ev.act == "archive" and ev.value) then
-    if state then
-      for _, row in state.snapshot.rows do
-        -- Menu labels stay readable; the keyed node identifies the clicked row.
-        if row.source ~= "omp" and (((ev.act == "Delete session" or ev.act == t("Delete session")) and ev.node == "main.sessions.codex:" .. row.id)
-          or (ev.act == "archive" and ev.value == row.id)) then
-          if state.snapshot.archiveProtocol ~= 1 then
-            cx:toast("info", "Exit the Codex client with Ctrl+Q, then run codex-tern again to enable deleting sessions.")
-          elseif row.locked then
-            cx:toast("info", t("This session is open in another client."))
-          elseif not row.canArchive then
-            cx:toast("info", t("Finish this session's task, answers, queue and draft before deleting."))
-          else
-            send(cx, entry.target, "archive", row.id)
-            cx.layout:focus(entry.target)
-            poll(true)
-          end
-          break
-        end
-      end
-    end
-  elseif ev.act == "archive-disabled" then
-    cx:toast("info", if state and state.snapshot.archiveProtocol == 1
-      then t("Finish this session's task, answers, queue and draft before deleting.")
-      else "Exit the Codex client with Ctrl+Q, then run codex-tern again to enable deleting sessions.")
   elseif ev.act == "more" and state then send(cx, entry.target, "more"); poll(true) end
   -- Always consume owned clicks, including stale ones.
   return true

@@ -85,15 +85,27 @@ try {
   ctl('plugins run plugin.codex-tern.sessions');
   pass('isolated window plugin loads and registers its session action');
   // One explicit opening and bounded readiness attempt; no focus or polling workaround.
+  const item = '[data-role="codex-tern.sessions.item"]';
+  let sidebarReady = false;
   try {
-    await wait(() => tree('[data-role="codex-tern.sessions.pin"]').length > 0, 'sidebar plugin timer', 2500);
-    const pin = '[data-role="codex-tern.sessions.pin"]';
-    const [x, y, w, h] = tree(pin)[0].rect; ctl(`click ${x + w / 2} ${y + h / 2}`);
-    await wait(() => tree(`${pin}[aria-pressed="true"]`).length === 1, 'pin persisted'); ctl('shot pinned-sidebar');
-    ctl(`click ${pin}[aria-pressed="true"]`);
-    await wait(() => tree(`${pin}[aria-pressed="true"]`).length === 0, 'unpin persisted');
-    pass('sidebar pin and unpin buttons persist their state');
-  } catch { limitations.push('Headless window plugin timer did not initialize sidebar; pin pointer interaction was not tested. Backend sorting/persistence and Lua plugin loading are checked separately.'); }
+    await wait(() => tree(item).length > 0, 'sidebar row', 2500);
+    sidebarReady = true;
+  } catch { limitations.push('Headless window plugin timer did not initialize the sidebar. Pin pointer interaction was not tested.'); }
+  if (sidebarReady) {
+    const menu = '[role="menu"] [role="menuitem"]';
+    const pin = menu + ':nth-child(2)';
+    const target = item + '[title=' + JSON.stringify(tree(item)[0].title) + ']';
+    ctl(`click ${target} right`);
+    await wait(() => text(pin) === '置顶会话', 'pin menu item');
+    ctl(`click ${pin}`); ctl('wait 350');
+    ctl(`click ${target} right`);
+    await wait(() => text(pin) === '取消置顶', 'unpin menu item');
+    ctl('shot pinned-sidebar'); ctl(`click ${pin}`); ctl('wait 350');
+    ctl(`click ${target} right`);
+    await wait(() => text(pin) === '置顶会话', 'pin state cleared');
+    key('Escape');
+    pass('localized sidebar menu pins and unpins the session');
+  }
   const events = (await readFile(wire, 'utf8')).trim().split('\n').filter(Boolean).map(s => JSON.parse(s));
   assert.deepEqual(events.filter(e => e.dir === 'in' && e.body?.ev === 'error').map(e => e.body), []);
   pass('native protocol reports no UI errors');

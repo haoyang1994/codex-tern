@@ -47,32 +47,29 @@ return function(snapshot, selection, reveals, lit, showArchived)
         }},
       }},
     }}
+    if item.pinned then
+      table.insert(title.c, {k = "icon", p = {key = "pin-mark", name = "pin",
+        role = "codex-tern.sessions.pin-mark", attrs = {["aria-hidden"] = "true"}}})
+    end
     if locked then
       table.insert(title.c, {k = "icon", p = {key = "status", name = "lock", role = "codex-tern.sessions.lock", title = t("Open in another client")}})
     end
-    local can_archive = snapshot.archiveProtocol == 1 and item.canArchive and not locked
-    if snapshot.pinProtocol == 1 then
-      table.insert(title.c, {k = "el", p = {key = "pin", tag = "button", role = "codex-tern.sessions.pin",
-        aria = if item.pinned then t("Unpin session") else t("Pin session"),
-        title = if item.pinned then t("Unpin session") else t("Pin session"),
-        mark = if item.pinned then "pinned" else nil, attrs = {["aria-pressed"] = if item.pinned then "true" else "false"},
-        actions = {click = (if isOmp then "omp-pin=" else "pin=") .. item.id}}, c = {
-          {k = "text", p = {key = "icon", text = if item.pinned then "★" else "☆"}},
-        }})
+    local menu = {}
+    if not isOmp then
+      table.insert(menu, {label = t("Rename session"), act = "session-rename"})
     end
-    table.insert(title.c, {k = "el", p = {key = "archive", tag = "button", role = "codex-tern.sessions.archive",
-      aria = t("Archive session"), title = if can_archive then t("Archive session") else t("Session cannot be archived yet"),
-      mark = if can_archive then nil else "disabled", attrs = {["aria-disabled"] = if can_archive then "false" else "true"},
-      actions = {click = (if isOmp then "omp-archive=" else "archive=") .. item.id}}, c = {
-        {k = "icon", p = {key = "icon", name = "x"}},
-      }})
+    if snapshot.pinProtocol == 1 then
+      table.insert(menu, {label = t(if item.pinned then "Unpin session" else "Pin session"), act = "session-pin"})
+    end
+    table.insert(menu, {label = t("Archive session"), act = "session-archive",
+      disabled = snapshot.archiveProtocol ~= 1 or snapshot.selecting == true or not item.canArchive or item.locked == true})
     table.insert(rows, {k = "col", p = {key = key, role = "codex-tern.sessions.item",
       aria = name .. " · " .. engine .. " · " .. status_text,
       attrs = {["aria-current"] = if selected then "true" else "false"},
       mark = if selected then "pick" elseif locked then "locked"
         elseif not isOmp and selection and item.id == selection.id then "pending" else nil,
       title = name, actions = {click = if locked then nil elseif isOmp then "omp-resume=" .. item.id else "resume=" .. item.id,
-        menu = if isOmp then nil else {t("Rename session"), t("Delete session")}}}, c = {title}})
+        menu = menu}}, c = {title}})
   end
   local note = snapshot.error
   if note == nil or note == "" then

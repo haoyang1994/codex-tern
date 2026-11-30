@@ -3,16 +3,20 @@
 import {spawn, execFileSync} from 'node:child_process';
 import {existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, openSync, closeSync, statSync, unlinkSync, cpSync} from 'node:fs';
 import {resolve} from 'node:path';
+import {createHash} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import assert from 'node:assert/strict';
+import {FileLock} from '@oh-my-pi/pi-natives';
 import {prepareTernQaConfig} from './qa-tern-config.mjs';
 
 const repo = resolve(import.meta.dirname, '..');
 const out = `/private/tmp/ct-sidebar-host-${Date.now()}-${process.pid}`;
 const config = out + '/config', control = out + '/control.sock', socket = out + '/daemon.sock';
+const projectKey = createHash('sha256').update(JSON.stringify([out + '/cwd', socket, out + '/codex'])).digest('hex').slice(0, 28);
+const projectSocket = '/tmp/codex-tern-' + process.getuid() + '/' + projectKey + '.sock';
 const tern = '/Applications/Tern.app/Contents/MacOS/tern';
 const fixture = out + '/fixtures/crates/tern';
-const env = {PATH: '/Users/yanghao/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8',
+const env = {HOME: out + '/home', PATH: '/Users/yanghao/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8',
   TERN_CONFIG_DIR: config, TERN_DAEMON_SOCKET: socket, STENCIL_LOG_DIR: out + '/logs',
   XDG_CACHE_HOME: out + '/cache', XDG_STATE_HOME: out + '/state',
   ZDOTDIR: out + '/quiet-zsh', SHELL: out + '/quiet-shell',
@@ -20,12 +24,12 @@ const env = {PATH: '/Users/yanghao/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/u
   CODEX_HOME: out + '/codex', QA_CODEX_HOME: out + '/codex', QA_SESSION_FIXTURES: '1',
   QA_HISTORY_FILE: out + '/history.json', QA_RPC_LOG: out + '/rpc.jsonl', QA_EMPTY_SESSION_CWD: out + '/cwd',
   TERN_TSP_RECORD: out + '/wire.jsonl', WB_DATA_DIR: out + '/workbench'};
-for (const k of ['HOME', 'USER', 'LOGNAME', 'TMPDIR', '__CF_USER_TEXT_ENCODING'])
+for (const k of ['USER', 'LOGNAME', 'TMPDIR', '__CF_USER_TEXT_ENCODING'])
   if (process.env[k]) env[k] = process.env[k];
 mkdirSync(out, {recursive: false, mode: 0o700});
 mkdirSync(out + '/codex/thread-writer-locks', {recursive: true});
 await prepareTernQaConfig(config);
-for (const d of [config + '/plugins', fixture, out + '/fixtures/crates/plugins/fixtures', out + '/cwd', env.ZDOTDIR])
+for (const d of [config + '/plugins', fixture, out + '/fixtures/crates/plugins/fixtures', out + '/cwd', env.ZDOTDIR, env.HOME])
   mkdirSync(d, {recursive: true});
 for (const f of ['.zshenv', '.zprofile', '.zshrc', '.zlogin']) writeFileSync(env.ZDOTDIR + '/' + f, '');
 const plugin = resolve(repo, 'tern-plugin');
@@ -127,6 +131,8 @@ const text = sel => tree(sel).map(n => n.text ?? '').join('\n');
 const row = title => `[data-role="codex-tern.sessions.item"][title="${title}"]`;
 const selected = '[data-role="codex-tern.sessions.item"][data-mark="pick"]';
 const editor = '[data-role="omp.editor"] .sf-editor';
+const menu = '[role="menu"] [role="menuitem"]';
+const menuItem = i => menu + ':nth-child(' + i + ')';
 const click = sel => ctl('click ' + sel);
 const type = value => ctl('type ' + JSON.stringify(value));
 const key = value => ctl('key ' + value);
@@ -139,7 +145,18 @@ async function wait(check, label, timeout = 6000) {
   throw Error('Timed out: ' + label);
 }
 const quote = v => "'" + v.replaceAll("'", "'\\''") + "'";
+async function sessionMenu(title, pinLabel = 'Pin session') {
+  await wait(() => !tree(menu).length, 'previous menu dismissed');
+  const active = tree(selected)[0]?.title;
+  click(row(title) + ' right');
+  await wait(() => tree(menu).length, 'Codex context menu');
+  assert.deepEqual(tree(menu).slice(0, 3).map(n => n.text), ['Rename session', pinLabel, 'Archive session']);
+  assert.equal(tree(menu).filter(n => n.text === 'Archive session').length, 1);
+  assert.equal(tree(selected)[0]?.title, active);
+}
+const occupied = FileLock.tryAcquire(out + '/codex/thread-writer-locks/saved-3.lock');
 try {
+  assert(occupied, 'fixture writer lock');
   evidence.version = cli(['--version']).trim();
   const catalog = JSON.parse(cli(['plugin', 'list', '--json']));
   assert.equal(catalog.problems.length, 0); assert.equal(catalog.plugins.length, 1); evidence.catalog = catalog;
@@ -158,26 +175,58 @@ try {
   assert(evidence.ids.light && evidence.ids.client !== evidence.ids.light);
   assert.equal(tree('[data-role="codex-tern.sessions.traffic"]').length, tree('[data-role="codex-tern.sessions.item"]').length);
   assert(tree('[data-role="codex-tern.sessions.traffic"]').every(n => n.rect[2] === 8 && n.rect[3] === 8 && n.title));
+  assert.equal(tree('[data-role="codex-tern.sessions.item"] button').length, 0);
   assert(!text('[data-role="codex-tern.sessions"]').includes('EXCLUDED_OTHER_FOLDER'));
   evidence.passed.push('Actual fixed-backend client auto-opens a host sessions block with one accessible 8x8 lamp per row and preserved focus');
   click(row('Saved session 1'));
   await wait(() => tree(selected)[0]?.title === 'Saved session 1' && text('[data-role="omp.assistant"]').includes('QA_SAVED_HISTORY_1'), 'host row click -> window route -> live client navigation');
-  click(`${row('Saved session 1')} [data-role="codex-tern.sessions.pin"]`);
-  await wait(() => tree(`${row('Saved session 1')} [data-role="codex-tern.sessions.pin"][data-mark="pinned"]`).length === 1, 'pin click');
+  const prefs = env.XDG_STATE_HOME + '/codex-tern/preferences.json';
+  const isPinned = () => existsSync(prefs) && JSON.parse(readFileSync(prefs, 'utf8')).pinned.includes('saved-1');
+  await sessionMenu('Saved session 1'); click(menuItem(2));
+  await wait(() => isPinned(), 'pin persisted');
+  await sessionMenu('Saved session 1', 'Unpin session'); click(menuItem(2));
+  await wait(() => !isPinned(), 'unpin persisted');
+  click(editor); type('QA draft blocks archive');
+  await wait(() => {
+    if (tree(menu).length) return false;
+    click(row('Saved session 1') + ' right');
+    if (tree(menuItem(3) + '.dis').length) return true;
+    key('Escape');
+    return false;
+  }, 'unsent draft disables archive');
+  click(menuItem(3));
+  if (tree(menu).length) key('Escape');
+  assert.equal(tree(selected)[0]?.title, 'Saved session 1');
+  assert(text('.sf-ed-text').includes('QA draft blocks archive'));
+  click(editor); key('Meta+a'); key('Backspace');
   const more = '[data-role="codex-tern.sessions.note"][data-id$="more"]';
   if (tree(more).length) click(more);
   await wait(() => tree('[data-role="codex-tern.sessions.item"]').length === 7, 'pagination');
-  evidence.passed.push('Real row navigation, star pinning, folder filtering and pagination survive host/window action bridging');
-  click(`${row('Saved session 2')} right`);
-  await wait(() => text('[role="menu"] [role="menuitem"]').includes('Rename session'), 'context menu');
-  click('[role="menu"] [role="menuitem"]:first-child');
+  evidence.passed.push('Real row navigation, context-menu pin/unpin, folder filtering and pagination survive host/window action bridging');
+  await sessionMenu('Saved session 2');
+  ctl('shot codex-session-menu');
+  click(menuItem(1));
   await wait(() => tree('[data-role="ct.session.name"]').length === 1, 'rename action');
   key('Meta+a'); type('Renamed sidebar row'); key('Enter');
   await wait(() => tree(row('Renamed sidebar row')).length === 1, 'renamed row');
-  click(`${row('Saved session 3')} [data-role="codex-tern.sessions.archive"]`);
+  const locked = row('Saved session 3') + ' [data-role="codex-tern.sessions.lock"]';
+  await wait(() => tree(locked).length, 'sidebar lock');
+  await sessionMenu('Saved session 3');
+  assert.equal(tree(menuItem(3) + '.dis').length, 1);
+  click(menuItem(3));
+  if (tree(menu).length) key('Escape');
+  assert.equal(tree(row('Saved session 3')).length, 1);
+  occupied.release();
+  click('[data-role="codex-tern.sessions.refresh"]');
+  await wait(() => !tree(locked).length, 'unlocked session');
+  await sessionMenu('Saved session 3');
+  assert.equal(tree(menuItem(3) + '.dis').length, 0);
+  click(menuItem(3));
   await wait(() => tree(row('Saved session 3')).length === 0, 'background archive');
   assert.equal(tree(selected)[0]?.title, 'Saved session 1');
-  evidence.passed.push('Native context-menu rename and trailing archive retain row identity and do not switch to a background row');
+  const archived = JSON.parse(readFileSync(env.QA_HISTORY_FILE, 'utf8')).threads.find(t => t.id === 'saved-3');
+  assert(archived.archived && archived.turns[0].items[0].text === 'QA_SAVED_HISTORY_3');
+  evidence.passed.push('Native context-menu rename and archive preserve selection, respect a writer lock and keep the archived transcript');
   click(editor); type('hold'); key('Enter');
   await wait(() => tree('.ct-session-working').length === 1, 'running snapshot delivered to host');
   const before = snapshot('working');
@@ -257,6 +306,7 @@ try {
 } catch (e) {
   failure = e; evidence.errors.push(e.stack ?? String(e));
 } finally {
+  occupied?.release();
   try {captureOwned();} catch (e) {evidence.errors.push('ownership capture: ' + e.message);}
   if (ready) {try {ctl('quit');} catch {server?.kill('SIGTERM');}}
   for (const c of children) if (c.exitCode === null && c.signalCode === null) c.kill('SIGTERM');
@@ -271,8 +321,9 @@ try {
   evidence.ownedProcesses = [...owned.values()];
   evidence.remaining = [...owned.values()].filter(p => same(rows.find(r => r.pid === p.pid), p));
   evidence.preExistingTernStillPresent = evidence.preExistingTern.every(p => same(rows.find(r => r.pid === p.pid), p));
-  for (const path of [control, socket]) if (!evidence.remaining.length && existsSync(path) && statSync(path).isSocket()) unlinkSync(path);
-  evidence.endpointsRemaining = [control, socket].filter(existsSync);
+  const endpoints = [control, socket, socket + '.lock', projectSocket];
+  for (const path of endpoints) if (!evidence.remaining.length && existsSync(path)) unlinkSync(path);
+  evidence.endpointsRemaining = endpoints.filter(existsSync);
   evidence.events = existsSync(out + '/tern.log') ? events() : [];
   if (fd !== undefined) closeSync(fd);
   evidence.ok = !failure && !evidence.errors.length && !evidence.remaining.length && !evidence.endpointsRemaining.length;

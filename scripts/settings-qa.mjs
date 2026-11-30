@@ -55,7 +55,7 @@ async function rename(title) {
   const current = tree(selected)[0]?.title;
   click(`${row(title)} right`);
   await wait(() => text('[role="menu"] [role="menuitem"]').includes('Rename session'), 'native context menu');
-  assert.deepEqual(tree('[role="menu"] [role="menuitem"]').slice(0, 2).map(node => node.text), ['Rename session', 'Delete session']);
+  assert.deepEqual(tree('[role="menu"] [role="menuitem"]').slice(0, 3).map(node => node.text), ['Rename session', 'Pin session', 'Archive session']);
   assert.equal(tree(selected)[0]?.title, current, 'right click does not select the row');
   click('[role="menu"] [role="menuitem"]:first-child');
   await wait(() => tree('[data-role="ct.session.name"]').length === 1, 'rename dialog');
@@ -83,7 +83,7 @@ try {
     resolve(root, 'test/fixtures/ui-app-server.mjs')].map(quote).join(' ');
   ctl(`run ${JSON.stringify(command)}`);
   await wait(() => tree(row('Saved session 1')).length === 1 && text('.sf-dock').includes('QA Model'), 'ready client and sidebar');
-  assert.equal(tree('[data-role="codex-tern.sessions.delete"]').length, 0);
+  assert.equal(tree('[data-role="codex-tern.sessions.item"] button').length, 0);
   assert.equal(tree('[data-role="ct.reply.fork"]').length, 0, 'blank conversations have no fork action');
   const sourceId = threads().find(t => t.name === 'QA session 1').id;
 

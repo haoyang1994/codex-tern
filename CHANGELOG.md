@@ -2,6 +2,17 @@
 
 Notable changes, newest first. This log starts with the update below.
 
+## 2026-11-30
+
+### Changed
+
+- Move pin, unpin and archive actions for Codex and omp sessions into the session context menu.
+- Mark pinned Codex and omp sessions with a small pushpin.
+
+### Fixed
+
+- Show the first accepted omp prompt as the session title while a reply or tool is still running. Reopening an older unnamed session can recover its title from its saved messages.
+
 ## 2026-11-27
 
 ### Added

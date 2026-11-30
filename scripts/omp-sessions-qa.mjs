@@ -157,8 +157,35 @@ const input = '[data-role="omp.editor"] .sf-editor';
 const userText = '.sf-ed-text';
 const selected = role('item') + '[data-mark="pick"]';
 const row = title => role('item') + '[title=' + JSON.stringify(title) + ']';
-const pin = role('pin');
-const archive = role('archive');
+const pinMark = role('pin-mark');
+const menuItems = '[role="menu"] [role="menuitem"]';
+async function sessionMenu(target, labels, archiveDisabled) {
+  const current = tree(selected)[0]?.title;
+  const items = await wait(() => {
+    if (tree(menuItems).length) return false;
+    click(target + ' right');
+    const nodes = tree(menuItems);
+    const expected = labels.every((label, index) => nodes[index]?.text === label);
+    const disabled = nodes[labels.length - 1]?.class.split(' ').includes('dis');
+    if (expected && (archiveDisabled === undefined || disabled === archiveDisabled)) return nodes;
+    if (nodes.length) key('Escape');
+    return false;
+  }, 'session context menu: ' + labels.join(', '));
+  assert.equal(items.filter(node => ['Archive session', '归档会话'].includes(node.text)).length, 1);
+  assert.equal(tree(selected)[0]?.title, current, 'right click preserves selection');
+  return items;
+}
+const menuItem = index => menuItems + ':nth-child(' + index + ')';
+const codexMenu = title => ['Rename session', title, 'Archive session'];
+const ompMenu = title => [title, 'Archive session'];
+// Offscreen window timers can leave the host frame behind the client bridge.
+const refreshSidebar = () => ctl('plugins run plugin.codex-tern.sessions');
+async function archiveBlocked(target, labels) {
+  await sessionMenu(target, labels, true);
+  click(menuItem(labels.length));
+  assert.equal(tree(target).length, 1, 'disabled action leaves the original row');
+  if (tree(menuItems).length) key('Escape');
+}
 const stop = '[data-role="omp.composer.stop"]';
 const assistant = '[data-role="omp.assistant"]';
 const select = async title => {
@@ -166,7 +193,13 @@ const select = async title => {
   await wait(() => tree(row(title) + '[data-mark="pick"]').length, 'selected ' + title);
 };
 function type(value) { click(input); ctl('type ' + JSON.stringify(value)); }
-function say(value) { type(value); key('Enter'); }
+function say(value) {
+  type(value); ctl('wait 100');
+  if (tree('[data-role="omp.autocomplete"]').length) { key('Escape'); ctl('wait 50'); }
+  click('[data-role="omp.composer.send"][aria-disabled="false"]');
+}
+function clear() { click(input); key('Meta+a'); key('Backspace'); }
+const waitText = (selector, value, ms) => wait(() => text(selector).includes(value), value, ms);
 function assertPane(label, original) {
   const current = identity(label);
   assert.equal(current.surface.role, 'codex-tern');
@@ -234,7 +267,10 @@ if (argv[0] === 'inspect' && process.env.QA_RELAY_COLD === '1') {
   writeFileSync(join(index, legacyId + '.json'), JSON.stringify({ id: legacyId, file: legacy.sessionFile, cwd,
     title: 'Legacy omp', pid: 1, updatedAt: 1792558800 }));
   const entries = () => readdirSync(index).map(name => JSON.parse(readFileSync(join(index, name), 'utf8')));
-  const flags = id => JSON.parse(readFileSync(join(root, 'flags', id + '.json'), 'utf8'));
+  const flags = id => {
+    const path = join(root, 'flags', id + '.json');
+    return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
+  };
 
   const envPlugin = join(out, 'env-plugin');
   mkdirSync(envPlugin);
@@ -281,7 +317,7 @@ if (argv[0] === 'inspect' && process.env.QA_RELAY_COLD === '1') {
   assertPane('omp-new', codex);
   await wait(() => text('[data-role="codex-tern.toc.note"]').includes('Session TOC is available for Codex.'), 'Codex-only TOC feedback');
   assert(tree(role('item')).every(node => node.rect[3] <= 28), 'compact mixed rows');
-  assert(tree(row('New omp session') + ' button').some(node => node.tag === 'button'), 'native sidebar actions are buttons');
+  assert.equal(tree(role('item') + ' button').length, 0, 'no inline session actions');
   const native = entries().find(item => item.id !== legacyId);
   assert(native);
   assert.equal(native.cwd, cwd);
@@ -292,6 +328,11 @@ if (argv[0] === 'inspect' && process.env.QA_RELAY_COLD === '1') {
   await wait(() => text(assistant + ' *').includes('OMP_LIVE_PARTIAL'), 'native streaming delta');
   assert(!text(assistant + ' *').includes('OMP_PERSISTED_FINAL'));
   assert(tree(stop).length);
+  await wait(() => entries().find(item => item.id === native.id).title === 'OMP_STREAM_QA', 'first user message indexed before reply completes');
+  refreshSidebar();
+  await wait(() => tree(row('OMP_STREAM_QA') + '[data-mark="pick"]').length, 'title visible during held reply', 4000);
+  assert(!releaseAnswer && tree(stop).length && !text(assistant + ' *').includes('OMP_PERSISTED_FINAL'));
+  result.checks.push('While the first reply is held by the loopback fixture, the accepted native user message is already indexed and displayed as the session title.');
   shot('omp-streaming');
   releaseAnswer = true;
   await wait(() => text(assistant + ' *').includes('OMP_PERSISTED_FINAL') && !tree(stop).length, 'completed stream');
@@ -310,7 +351,7 @@ if (argv[0] === 'inspect' && process.env.QA_RELAY_COLD === '1') {
   await wait(() => tree(request).length, 'real omp permission request');
   assert(!modelRequests.some(request => request.toolResult));
   assert(!existsSync(join(cwd, 'approval-output.txt')));
-  assert(tree(row('OMP_STREAM_QA') + ' ' + archive + '[aria-disabled="true"]').length);
+  await archiveBlocked(row('OMP_STREAM_QA'), ompMenu('Pin session'));
   shot('omp-confirmation');
   const choices = tree(request + ' button').map(node => node.text || node.attrs?.['aria-label']).filter(Boolean);
   assert(choices.includes('Approve') && choices.includes('Deny'));
@@ -324,23 +365,45 @@ if (argv[0] === 'inspect' && process.env.QA_RELAY_COLD === '1') {
   result.checks.push('Native omp requests user input before the tool continues. Archive is disabled during the request. User explicitly declined, and the Stop control interrupted a subsequent native stream.');
 
   const ompRow = row('OMP_STREAM_QA');
-  click(row('Saved session 2') + ' ' + pin);
-  await wait(() => tree(row('Saved session 2') + ' ' + pin + '[aria-pressed="true"]').length, 'Codex pin');
-  click(ompRow + ' ' + pin);
-  await wait(() => tree(ompRow + ' ' + pin + '[aria-pressed="true"]').length, 'omp pin');
-  assert.equal(flags(native.id).pinned, true);
-  click(ompRow + ' ' + pin); await wait(() => flags(native.id).pinned === false, 'omp unpin');
-  click(ompRow + ' ' + pin);
-  await wait(() => flags(native.id).pinned === true
-    && tree(ompRow + ' ' + pin + '[aria-pressed="true"]').length, 'omp repin on disk and in the sidebar');
-  const order = tree(role('label')).map(node => node.text);
-  assert.deepEqual(order.slice(0, 2).sort(), ['OMP_STREAM_QA', 'Saved session 2']);
+  const codexRow = row('Saved session 2');
+  await sessionMenu(codexRow, codexMenu('Pin session')); click(menuItem(2));
+  await wait(() => tree(role('item'))[0]?.title === 'Saved session 2' && tree(codexRow + ' ' + pinMark).length, 'Codex pin');
+  await sessionMenu(ompRow, ompMenu('Pin session')); click(menuItem(1));
+  await wait(() => flags(native.id).pinned === true, 'omp pin persisted');
+  refreshSidebar();
+  await sessionMenu(ompRow, ompMenu('Unpin session')); click(menuItem(1));
+  await wait(() => flags(native.id).pinned === false, 'omp unpin persisted');
+  refreshSidebar();
+  await wait(() => !tree(ompRow + ' ' + pinMark).length, 'omp pin marker removed');
+  await sessionMenu(ompRow, ompMenu('Pin session')); click(menuItem(1));
+  await wait(() => flags(native.id).pinned === true, 'omp repin persisted');
+  refreshSidebar();
+  await wait(() => tree(role('item')).slice(0, 2).map(node => node.title).sort().join(',') === 'OMP_STREAM_QA,Saved session 2', 'mixed pins sort first');
+  for (const target of [codexRow, ompRow]) {
+    const icon = target + ' ' + pinMark;
+    const [glyph] = tree(icon + ' > svg.ico');
+    assert(glyph, 'Tern renders the native pin SVG');
+    assert.equal(tree(icon + '.sf-act').length, 0, 'indicator has no action');
+    const [mark] = tree(icon);
+    const [title] = tree(target + ' ' + role('title'));
+    assert.deepEqual(mark.rect.slice(2), [12, 12]);
+    assert.deepEqual(glyph.rect.slice(2), [12, 12]);
+    assert(mark.rect[0] >= title.rect[0] + title.rect[2] - 1, 'pin sits to the right of the title');
+  }
+  shot('mixed-pin-marks');
   type('Keep this omp draft');
-  await wait(() => tree(ompRow + ' ' + archive + '[aria-disabled="true"]').length, 'draft blocks archive');
-  key('Meta+a'); key('Backspace');
-  await wait(() => tree(ompRow + ' ' + archive + '[aria-disabled="false"]').length, 'draft cleared');
-  click(ompRow + ' ' + archive);
-  await wait(() => !tree(ompRow).length && flags(native.id).archived, 'archived and hidden');
+  await waitText(userText, 'Keep this omp draft');
+  refreshSidebar();
+  await archiveBlocked(ompRow, ompMenu('Unpin session'));
+  clear();
+  await wait(() => !text(userText).includes('Keep this omp draft'), 'draft cleared');
+  refreshSidebar();
+  await sessionMenu(ompRow, ompMenu('Unpin session'), false);
+  shot('omp-session-menu');
+  click(menuItem(2));
+  await wait(() => flags(native.id).archived, 'omp archive persisted');
+  refreshSidebar();
+  await wait(() => !tree(ompRow).length, 'archived and hidden');
   assert.equal(flags(native.id).pinned, true);
   assert(existsSync(native.file));
   assertPane('after-archive', codex);
@@ -405,19 +468,23 @@ if (argv[0] === 'inspect' && process.env.QA_RELAY_COLD === '1') {
   assert.deepEqual(relayCommands, ['focus ' + codex.pane, 'focus ' + codex.pane, '-e']);
   assert.equal(restarted.panes.filter(p => p.tab === restarted.info.tab).length, codex.panes.filter(p => p.tab === codex.info.tab).length);
   assert(!tree(ompRow).length);
+  assert.equal(tree(codexRow + ' ' + pinMark).length, 1, 'Codex pin restored after restarting the client');
   click(archivedToggle);
   await wait(() => tree(role('restore')).length, 'archived row on restarted runtime');
   click(role('restore'));
-  await wait(() => tree(ompRow + ' ' + pin + '[aria-pressed="true"]').length && !flags(native.id).archived, 'restored pin and original ID');
+  await wait(() => flags(native.id).pinned && !flags(native.id).archived, 'restored flags persisted');
+  refreshSidebar();
+  await wait(() => tree(ompRow + ' ' + pinMark).length, 'restored original row and omp pin');
+  await sessionMenu(ompRow, ompMenu('Unpin session')); key('Escape');
   assert.equal(await invoke(['--resume', native.id]), 'omp session ID verified: ' + native.id);
   await wait(() => text(assistant + ' *').includes('OMP_PERSISTED_FINAL'), 'rehydrated original messages after restart');
   assertPane('restored-native-id', restarted);
   shot('omp-restored');
   await select('Saved session 1');
   await wait(() => text(userText).includes('Unsent Codex draft'), 'persisted Codex draft');
-  click(row('Saved session 2') + ' ' + pin);
-  await wait(() => tree(row('Saved session 2') + ' ' + pin + '[aria-pressed="false"]').length, 'Codex unpin');
-  click(row('Saved session 2') + ' ' + archive);
+  await sessionMenu(codexRow, codexMenu('Unpin session')); click(menuItem(2));
+  await wait(() => !tree(codexRow + ' ' + pinMark).length, 'Codex pin marker removed');
+  await sessionMenu(codexRow, codexMenu('Pin session')); click(menuItem(3));
   await wait(() => !tree(row('Saved session 2')).length, 'Codex archive');
   result.checks.push('A cold CLI invocation creates one normal chat pane. After reopening the runtime, omp remains archived and pinned, restores its original ID and transcript, and Codex draft recovery, pin and archive still work.');
   result.modelRequests = modelRequests.map(({ path, model, toolResult }) => ({ path, model, toolResult }));

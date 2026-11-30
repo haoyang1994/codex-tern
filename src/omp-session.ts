@@ -57,12 +57,18 @@ export async function writeOmpJson(path: string, value: object) {
 const messageText = (content: Message['content']) => typeof content === 'string' ? content
   : (content ?? []).filter(part => part.type === 'text').map(part => part.text ?? '').join('\n');
 
+function savedTitle(title: unknown) {
+  if (typeof title !== 'string') return '';
+  const name = title.trim();
+  return name === 'New omp session' || name === '新建 omp 会话' ? '' : name;
+}
+
 export class OmpProject {
   readonly root: string;
   private readonly entries = new Map<string, Entry>();
   private readonly live = new Map<string, OmpConversation>();
   private opening?: Promise<OmpConversation>;
-  private flagWrites = Promise.resolve();
+  private writes = Promise.resolve();
   private closed = false;
   private refreshSequence = 0;
 
@@ -122,8 +128,12 @@ export class OmpProject {
 
   setFlags(id: string, change: Flags | 'toggle-pin') {
     if (this.closed) return Promise.reject(new Error('The omp project is closing.'));
-    const write = this.flagWrites.then(() => this.saveFlags(id, change));
-    this.flagWrites = write.catch(() => {});
+    return this.enqueueWrite(() => this.saveFlags(id, change));
+  }
+
+  private enqueueWrite(work: () => Promise<void>) {
+    const write = this.writes.then(work);
+    this.writes = write.catch(() => {});
     return write;
   }
 
@@ -155,11 +165,12 @@ export class OmpProject {
   }
 
   private async openSession(id?: string) {
-    const record = id === undefined ? undefined : await this.read(id);
+    let record = id === undefined ? undefined : await this.read(id);
     if (id !== undefined && (!record || record.archived)) throw new Error('This omp session is unavailable in the current project.');
     const previous = id === undefined ? undefined : this.live.get(id);
     if (previous?.connection === 'ready') return previous;
     await previous?.close();
+    if (previous) await this.writes;
     const executable = ompExecutable();
     if (!executable) throw new Error('omp was not found. Install it in Tern’s Agents settings or put omp on PATH.');
     await Promise.all(['sessions', 'index', 'locks'].map(dir => mkdir(join(this.root, dir), { recursive: true, mode: 0o700 })));
@@ -167,8 +178,10 @@ export class OmpProject {
     let rpc: OmpRpc | undefined;
     try {
       if (lock && !lock.acquired) throw new Error('This omp session is open in another client.');
-      if (record && (await this.read(record.id))?.archived)
-        throw new Error('Restore this omp session before opening it.');
+      if (record) {
+        record = await this.read(record.id);
+        if (!record || record.archived) throw new Error('Restore this omp session before opening it.');
+      }
       rpc = new OmpRpc(executable, ['--mode', 'rpc', '--no-pty', '--no-title', '--allow-home', '--cwd', this.cwd,
         '--approval-mode', 'always-ask', '--extension', extension, '--session-dir', join(this.root, 'sessions'),
         ...(record ? ['--resume', record.file] : [])], this.cwd);
@@ -181,30 +194,39 @@ export class OmpProject {
       try {
         const buffer = Buffer.alloc(16384);
         const { bytesRead } = await file.read(buffer);
-        const header = buffer.toString('utf8', 0, bytesRead).split('\n', 3).slice(0, 2)
-          .map(line => JSON.parse(line)).find(line => line.type === 'session');
+        let header;
+        for (const line of buffer.toString('utf8', 0, bytesRead).split('\n', 3).slice(0, 2)) {
+          if (!line) continue;
+          const entry = JSON.parse(line);
+          if (entry.type === 'session') { header = entry; break; }
+        }
         if (!header || header.id !== state.sessionId || await realpath(header.cwd) !== this.cwd)
           throw new Error('omp opened a session belonging to a different project or ID.');
       } finally { await file.close(); }
       lock ??= FileLock.tryAcquire(this.lockPath(state.sessionId));
       if (!lock.acquired) throw new Error('This omp session is open in another client.');
       this.refreshSequence++;
-      const update = async () => {
+      const nativeTitle = typeof state.sessionName === 'string' ? state.sessionName.trim() : '';
+      const knownTitle = nativeTitle || savedTitle(record?.title);
+      const update = () => this.enqueueWrite(async () => {
+        const current = this.entries.get(state.sessionId);
         const entry: Record = { id: state.sessionId, cwd: this.cwd, file: state.sessionFile,
-          title: state.sessionName || record?.title || session.firstPrompt,
-          updatedAt: session.activityAt || record?.updatedAt || Math.floor(Date.now() / 1000) };
+          title: knownTitle || session.firstPrompt,
+          updatedAt: Math.max(session.activityAt, current?.updatedAt ?? record?.updatedAt ?? 0) || Math.floor(Date.now() / 1000) };
         await writeOmpJson(this.index(entry.id), entry);
         this.refreshSequence++;
         this.entries.set(entry.id, { ...record, ...this.entries.get(entry.id), ...entry });
         this.changed();
-      };
+      });
       await session.hydrate(state);
       if (previous) session.unconfirmed = [...previous.unconfirmed];
       await update();
       session.on('change', this.changed);
-      session.on('settled', () => { void update().catch(error => session.notice(error.message, true)); });
+      const persist = () => { void update().catch(error => session.notice(error.message, true)); };
+      if (!knownTitle) session.on('first-prompt', persist);
+      session.on('settled', persist);
       const acquired = lock;
-      session.once('closed', () => acquired.release());
+      session.once('closed', () => { void this.writes.then(() => acquired.release()); });
       this.live.set(state.sessionId, session);
       return session;
     } catch (error) {
@@ -217,8 +239,9 @@ export class OmpProject {
   async close() {
     this.closed = true;
     await this.opening?.catch(() => {});
-    await this.flagWrites;
+    await this.writes;
     await Promise.all([...this.live.values()].map(session => session.close()));
+    await this.writes;
   }
 }
 
@@ -230,7 +253,8 @@ export class OmpConversation extends Conversation {
   private modelName = '';
   thinking = '';
   private message?: { id: string; turnId: string };
-  private closing = false;
+  private closing?: Promise<void>;
+  private promptTitle = '';
 
   constructor(codex: CodexRpc, cwd: string, private readonly native: OmpRpc) {
     super(codex, cwd);
@@ -245,10 +269,12 @@ export class OmpConversation extends Conversation {
   }
 
   override get model() { return this.modelName || 'omp'; }
-  get firstPrompt() {
-    const first = this.items.find(item => item.item.type === 'userMessage')?.item;
-    return first?.type === 'userMessage' ? first.content.filter(i => i.type === 'text').map(i => i.text)
-      .join(' ').replace(/\s+/g, ' ').trim().slice(0, 240) : '';
+  get firstPrompt() { return this.promptTitle; }
+
+  private rememberFirstPrompt(message: Message) {
+    if (this.promptTitle || message.role !== 'user') return;
+    this.promptTitle = messageText(message.content).replace(/\s+/g, ' ').trim().slice(0, 240);
+    if (this.promptTitle) this.emit('first-prompt');
   }
 
   async hydrate(state: State) {
@@ -266,6 +292,7 @@ export class OmpConversation extends Conversation {
     this.resetHistory();
     let turn: Turn | undefined;
     for (const message of result.messages) {
+      this.rememberFirstPrompt(message);
       if (!turn || message.role === 'user') {
         turn = this.makeTurn(message.timestamp);
         this.turns.set(turn.id, turn);
@@ -361,6 +388,7 @@ export class OmpConversation extends Conversation {
         if (event.type === 'message_start' || !this.message) this.message = { id: randomUUID(), turnId: turn };
         const done = event.type === 'message_end';
         this.showMessage(event.message, this.message.id, this.message.turnId, done);
+        if (done) this.rememberFirstPrompt(event.message);
         if (done) this.message = undefined;
         if (event.message.stopReason === 'error') {
           this.turns.get(turn)!.status = 'failed';
@@ -441,10 +469,7 @@ export class OmpConversation extends Conversation {
     await this.native.request('abort');
   }
 
-  async close() {
-    if (this.closing) return this.native.close();
-    this.closing = true;
-    await this.native.close();
-    this.emit('closed');
+  close() {
+    return this.closing ??= this.native.close().then(() => { this.emit('closed'); });
   }
 }
