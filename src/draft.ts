@@ -2,6 +2,7 @@ import type { Key, EditorProps } from '@stencil-hq/tern';
 import { Editor } from '@oh-my-pi/pi-tui/components/editor';
 import { getEditorTheme } from '@oh-my-pi/pi-tui/theme/tui-adapters';
 import { Completion } from './completion';
+import type { OmpCommand } from './commands';
 import { skillNames, skillPrefix, type SkillInput, type Skills } from './skills';
 import type { Language } from './i18n';
 import type { DescribeContext, NativeNode } from '@oh-my-pi/pi-tui/native/node';
@@ -37,6 +38,7 @@ export class Draft {
   private cwd = '';
   private language: Language = 'en';
   private skills?: Skills;
+  private omp?: readonly OmpCommand[];
   selectedSkills: SkillInput[] = [];
   context = context;
 
@@ -71,12 +73,12 @@ export class Draft {
   get completing() { return this.editor.isShowingAutocomplete(); }
   get vim() { return this.editor.vimEnabled; }
   setVim(enabled: boolean) { this.editor.setVimMode(enabled); this.selection = undefined; this.onUpdate?.(); }
-  setWorkspace(cwd: string, skills?: Skills, language: Language = 'en') {
-    if (cwd === this.cwd && skills === this.skills && language === this.language) return;
+  setWorkspace(cwd: string, skills?: Skills, language: Language = 'en', omp?: readonly OmpCommand[]) {
+    if (cwd === this.cwd && skills === this.skills && language === this.language && omp === this.omp) return;
     if (this.cwd && cwd !== this.cwd) this.selectedSkills = [];
     this.cwd = cwd;
-    this.skills = skills; this.language = language;
-    this.editor.setAutocompleteProvider(new Completion(cwd, language, skills, skill => this.selectSkill(skill)));
+    this.skills = skills; this.language = language; this.omp = omp;
+    this.editor.setAutocompleteProvider(new Completion(cwd, language, skills, skill => this.selectSkill(skill), omp));
   }
   selectSkill(skill: SkillInput) {
     this.selectedSkills = [...this.selectedSkills.filter(s => s.name !== skill.name), { ...skill }];

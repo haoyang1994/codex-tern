@@ -35,6 +35,8 @@ export class Controller extends EventEmitter {
   get codexThread() { return this.selected.thread; }
   get codexConnection() { return this.selected.connection; }
   get ompThinking() { return this.omp?.thinking; }
+  get ompSession() { return this.omp; }
+  get commandTarget() { return this.active; }
   private readonly conversations = new Map<string, Conversation>();
   private readonly archived = new Set<string>();
   private navigation = '';
@@ -697,10 +699,10 @@ export class Controller extends EventEmitter {
   loadHistory() { return this.selected.loadHistory(); }
   refreshHistory() { return this.active.refreshHistory(); }
   resolveUnconfirmed(id: string, retry = false) { this.active.resolveUnconfirmed(id, retry); }
-  submit(text: string, images: string[] = [], mode: 'steer' | 'queue' = 'steer', skills?: SkillInput[]) {
+  submit(text: string, images: string[] = [], mode?: 'steer' | 'queue', skills?: SkillInput[]) {
     if (this.selecting) return Promise.reject(new Error('Wait for the session to finish opening'));
     if (!this.sessionReady) return Promise.reject(new Error('Reconnect and open this session before sending.'));
-    if (this.omp) return this.omp.submit(text, images);
+    if (this.omp) return this.omp.submit(text, images, mode);
     const selected = this.selected;
     if (skills !== undefined || !skillNames(text).length) return selected.submit(text, images, mode, undefined, skills);
     return this.skills.resolve(text).then(resolved => {
@@ -711,10 +713,18 @@ export class Controller extends EventEmitter {
   stop() { return this.active.stop(); }
   runQueue() {
     if (!this.sessionReady) return Promise.reject(new Error('Reconnect and open this session before sending.'));
-    return this.selected.runQueue();
+    return this.omp ? this.omp.runLegacyQueue() : this.selected.runQueue();
   }
-  removeQueued(id: string) { this.selected.removeQueued(id); }
-  chooseModel(id: string) { this.selected.chooseModel(id); }
-  chooseEffort(effort: ReasoningEffort) { this.selected.chooseEffort(effort); }
+  removeQueued(id: string) { this.active.removeQueued(id); }
+  chooseModel(id: string, target = this.active) {
+    if (this.selecting || target !== this.active) throw new Error('The selected session changed. Reopen the model picker.');
+    if (this.omp) return this.omp.selectModel(id);
+    this.selected.chooseModel(id);
+  }
+  chooseEffort(effort: string, target = this.active) {
+    if (this.selecting || target !== this.active) throw new Error('The selected session changed. Reopen the model picker.');
+    if (this.omp) return this.omp.selectThinking(effort);
+    this.selected.chooseEffort(effort as ReasoningEffort);
+  }
   answer(id: RpcId, result: unknown, expected?: import('./conversation').PendingRequest) { this.active.answer(id, result, expected); }
 }

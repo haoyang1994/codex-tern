@@ -22,9 +22,9 @@ import { installChiefGuard, reservationProbe, reservedMessage, type ChiefGuard }
 import { Draft } from './draft';
 import { Composer } from './composer';
 import { parseCommand, commandHelp } from './commands';
+import { ompModelId, type OmpConversation, type OmpModel } from './omp-session';
 import { skillNames } from './skills';
 import { isRpcOutcomeUnknown } from './rpc';
-import type { ReasoningEffort } from './generated/ReasoningEffort';
 import type { UserInput } from './generated/v2/UserInput';
 import { Welcome, ComposerFrame, WorkingRow } from './omp-views';
 import { ompNode } from './omp-native';
@@ -108,6 +108,8 @@ export class NativeUI {
   private focused = 'dock.body.line.input';
   private savedDraft: Draft | null = null;
   private pickerSelected = '';
+  private modelPickerTarget?: Controller['commandTarget'];
+  private ompPicker?: { session: OmpConversation; models: OmpModel[]; levels: string[]; loading: boolean; error: string };
   private activityModes = new Map<string, 'expanded' | 'collapsed'>();
   private workingTurns = new Map<string, { id: string; startedAt: number }>();
   private workingRow?: { key: string; startedAt: number; reduceMotion: boolean; node: Node };
@@ -270,6 +272,7 @@ export class NativeUI {
       composer: this.composer, composerThread: this.composerThread, sessionDrafts: this.sessionDrafts,
       savedDraft: this.savedDraft, answerTarget: this.answerTarget, dialogDraft: this.dialogDraft,
       panel: this.panel, renaming: this.renaming, allThreads: this.allThreads, pickerSelected: this.pickerSelected,
+      modelPickerTarget: this.modelPickerTarget, ompPicker: this.ompPicker,
       pickerReturn: this.pickerReturn, folderBrowser: this.folderBrowser, workspaceError: this.workspaceError,
       focused: this.focused, visible: this.visible, sendMode: this.sendMode,
       activityModes: this.activityModes, workingTurns: this.workingTurns,
@@ -640,6 +643,7 @@ export class NativeUI {
   }
   private closePanel() {
     this.folderRead++;
+    this.ompPicker = undefined;
     if (this.pickerReturn && ['default-model', 'folders', 'models', 'effort'].includes(this.panel ?? '')) {
       const back = this.pickerReturn; this.pickerReturn = undefined;
       this.panel = back.panel; this.dialogDraft = back.draft; this.render();
@@ -656,8 +660,14 @@ export class NativeUI {
   }
   private openPanel(panel: NonNullable<NativeUI['panel']>, text = '') {
     if (this.pasting) { this.c.notice('Wait for the paste to finish.'); return; }
+    const session = this.c.ompSession;
+    if (['models', 'effort', 'skills'].includes(panel) && (this.navigating || this.c.selecting)) {
+      this.c.notice('Wait for the session to finish opening.', true); return;
+    }
     this.panel = panel; this.dialogDraft = new Draft();
-    this.pickerSelected = panel === 'models' ? this.c.model : panel === 'default-model' ? this.c.newSessionModel ?? 'codex-default' : panel === 'effort' ? this.c.effort
+    this.ompPicker = undefined;
+    this.modelPickerTarget = this.c.commandTarget;
+    this.pickerSelected = panel === 'models' ? this.c.model : panel === 'default-model' ? this.c.newSessionModel ?? 'codex-default' : panel === 'effort' ? session?.thinking ?? this.c.effort
       : panel === 'send-mode' ? this.sendMode : panel === 'history' ? this.c.sessionKey ?? '' : '';
     if (panel === 'history') {
       this.historyLoading = true;
@@ -665,8 +675,9 @@ export class NativeUI {
     }
     if (panel === 'skills') {
       this.dialogDraft.set(text);
-      this.action(async () => { await this.c.skills.list(); });
+      if (!session) this.action(async () => { await this.c.skills.list(); });
     }
+    if (session && (panel === 'models' || panel === 'effort' || panel === 'skills')) this.loadOmpPicker(session, panel);
     if (panel === 'workspace') { this.dialogDraft.set(this.c.cwd); this.workspaceError = ''; }
     else if (panel === 'rename') this.dialogDraft.set(text);
     if (panel === 'default-model') this.preferenceError = '';
@@ -676,6 +687,26 @@ export class NativeUI {
     if (panel === 'workspace' || panel === 'attach' || panel === 'rename') {
       this.focused = 'layer.panel.body.field'; this.surface.focus(this.focused);
     } else { this.focused = ''; this.surface.focus(null); }
+  }
+
+  private loadOmpPicker(session: OmpConversation, panel: 'models' | 'effort' | 'skills') {
+    const picker: NonNullable<NativeUI['ompPicker']> = { session, models: [], levels: [], loading: true, error: '' };
+    this.ompPicker = picker;
+    this.action(async () => {
+      try {
+        if (panel === 'models') picker.models = await session.availableModels();
+        if (panel === 'effort') picker.levels = await session.availableThinking();
+        if (panel === 'skills') await session.refreshCommands();
+      } catch (error) { picker.error = (error as Error).message; }
+      finally {
+        picker.loading = false;
+        if (this.ompPicker === picker && this.c.ompSession === session) {
+          if (panel === 'models') this.pickerSelected = session.model;
+          if (panel === 'effort') this.pickerSelected = session.thinking;
+          this.render();
+        }
+      }
+    });
   }
 
   private async saveDefaultModel(id: string) {
@@ -1088,10 +1119,12 @@ export class NativeUI {
     this.draft.context = { cols: this.session.caps.cols, dark: this.session.caps.dark,
       reduceMotion: this.session.caps.reduceMotion, supports: kind => this.session.caps.kinds.includes(kind),
       feature: name => this.session.caps.features.includes(name as any) };
-    const isOmp = c.engine === 'omp';
-    if (!this.answerTarget) this.draft.setWorkspace(c.cwd, isOmp ? undefined : c.skills, c.preferences.language);
-    const localCommand = !this.answerTarget && parseCommand(this.draft.submittedText, this.images).kind !== 'text';
-    const ready = (this.answerTarget || localCommand || (c.sessionReady && !!c.sessionId && !c.operation && !c.unconfirmed.length && (!isOmp || !c.busy && !c.requests.length))) && !this.pasting && !this.resolvingSkills;
+    const omp = c.ompSession, isOmp = !!omp;
+    const ompCommands = omp?.commands;
+    if (!this.answerTarget) this.draft.setWorkspace(c.cwd, isOmp ? undefined : c.skills, c.preferences.language, ompCommands);
+    const command = parseCommand(this.draft.submittedText, this.images, false, ompCommands);
+    const localCommand = !this.answerTarget && (command.kind === 'command' || command.kind === 'error');
+    const ready = (this.answerTarget || localCommand || (c.sessionReady && !!c.sessionId && !c.operation && !c.unconfirmed.length && (!isOmp || !c.requests.length))) && !this.pasting && !this.resolvingSkills;
     const pendingQuestion = this.answerTarget && c.requests.find(r => r.id === this.answerTarget!.requestId);
     if (this.answerTarget && !pendingQuestion) this.finishAnswer();
     const hasInput = !!this.draft.submittedText.trim() || (!this.answerTarget && this.images.length > 0);
@@ -1158,8 +1191,8 @@ export class NativeUI {
         </row>}
         {c.requests.map(r => this.renderRequest(r))}
         {!!c.unconfirmed.length && <section key="unconfirmed" head={this.t("Message delivery unconfirmed")}>
-          <text text={this.t(isOmp ? "omp may have received this message. Reconnect and check the conversation before deciding to retry." : "Codex may have received this message. Check the conversation before deciding to retry.")} />
-          {this.button('Check conversation', () => this.action(() => c.refreshHistory()), '', c.connection !== 'ready')}
+          <text text={this.t(isOmp ? "omp may have received this message. Check the conversation before deciding to retry." : "Codex may have received this message. Check the conversation before deciding to retry.")} />
+          {this.button('Check conversation', () => this.action(() => c.refreshHistory()), '', c.connection !== 'ready' || (isOmp && c.busy))}
           {c.unconfirmed.map(q => <col key={q.id} gap="xs">
             <text text={q.text || this.t("[Image]")} lines={3} />
             {!!q.images.length && <text tone="muted" text={this.t(`${q.images.length} attached image(s)`)} />}
@@ -1169,19 +1202,41 @@ export class NativeUI {
             </row>
           </col>)}
         </section>}
+        {omp?.nativeQueueError && <row key="native-queue-error" align="center" gap="sm">
+          <text tone="muted" text={this.t(omp.nativeQueueError)} />
+          {this.button('Retry', () => this.action(() => omp.refreshNativeQueue()))}
+        </row>}
+        {!!omp?.queuedMessageCount && !omp.queueTextAvailable &&
+          <text key="native-queue-count" tone="muted" text={this.t(`${omp.queuedMessageCount} queued`)} />}
+        {!!omp?.queuedMessages.length && <col key="native-queue" role="omp.queue" gap="xs">
+          {omp.queuedMessages.map((q, index) => <row key={q.id} role="omp.queue.item" align="center" gap="sm" title={q.text}>
+            <icon key="icon" name="corner-down-right" />
+            <text key="text" text={q.text.replace(/\t/g, ' ').replace(/\s*\r?\n\s*/g, ' ↵ ')} wrap="none" truncate="end" grow={1} />
+            <badge key="kind" role="ct.omp.queue.kind" text={this.t(q.kind === 'steering' ? 'Steer' : 'Queue')} />
+            {index === 0 && omp.queuedMessages.length > 1 && <badge key="count" role="omp.queue.count"
+              text={this.t(`${omp.queuedMessages.length} queued`)} />}
+            {c.sessionReady && !c.operation && omp.canRemoveNativeQueued
+              && omp.queuedMessages.find(row => row.kind === q.kind && row.text === q.text)?.id === q.id
+              && <row key="remove" role="omp.queue.edit" align="center" gap="xs"
+                aria={this.t("Remove queued message")} title={this.t("Remove queued message")}
+                onClick={() => this.action(() => omp.changeNativeQueue(q.id, 'delete'))}><icon name="x" /><text text={this.t("Remove")} /></row>}
+          </row>)}
+        </col>}
         {!!c.queue.length && <col key="queue" role="omp.queue" gap="xs">
+          {isOmp && <text tone="muted" text={this.t('Saved locally for recovery')} />}
           {c.queue.map((q, index) => <row key={q.id} role="omp.queue.item" align="center" gap="sm" title={q.text || this.t('Queued image')}>
             <icon key="icon" name="corner-down-right" />
             <text key="text" text={(q.text || (q.images.length === 1 ? this.t('[Image]') : this.t(`[${q.images.length} images]`)))
               .replace(/\t/g, ' ').replace(/\s*\r?\n\s*/g, ' ↵ ')} wrap="none" truncate="end" grow={1} />
             {index === 0 && (c.queue.length > 1 || c.queuePaused) && <badge key="count" role="omp.queue.count"
               text={[c.queue.length > 1 ? this.t(`${c.queue.length} queued`) : '', c.queuePaused ? this.t('paused') : ''].filter(Boolean).join(' · ')} />}
-            {index === 0 && !c.busy && !c.unconfirmed.length && <row key="run" role="omp.queue.edit" align="center" gap="xs"
+            {index === 0 && c.sessionReady && !c.busy && !c.unconfirmed.length
+              && !omp?.queuedMessageCount && <row key="run" role="omp.queue.edit" align="center" gap="xs"
               aria={this.t("Run next")} title={this.t("Run next queued message")} onClick={() => this.action(() => c.runQueue())}>
               <icon name="play" /><text text={this.t("Run next")} />
             </row>}
-            <row key="remove" role="omp.queue.edit" align="center" gap="xs" aria={this.t("Remove queued message")} title={this.t("Remove queued message")}
-              onClick={() => c.removeQueued(q.id)}><icon name="x" /><text text={this.t("Remove")} /></row>
+            {(!isOmp || !c.operation) && <row key="remove" role="omp.queue.edit" align="center" gap="xs" aria={this.t("Remove queued message")} title={this.t("Remove queued message")}
+              onClick={() => c.removeQueued(q.id)}><icon name="x" /><text text={this.t("Remove")} /></row>}
           </row>)}
         </col>}
         {this.renderWorking()}
@@ -1205,31 +1260,36 @@ export class NativeUI {
           </row>}
           <row key="line" role="omp.composer.line" align="start" gap="sm">
             <editor key="input" {...this.draft.nativeProps}
-              maxLines={9} grow={1} placeholder={this.answerTarget ? this.t("Type your answer…") : isOmp ? this.t("Message omp…")
-                : c.activeTurn ? this.t("Steer this turn, or queue a follow-up…") : this.t("Message Codex…")}
+              maxLines={9} grow={1} placeholder={this.answerTarget ? this.t("Type your answer…")
+                : c.activeTurn ? this.t("Steer this turn, or queue a follow-up…") : this.t(isOmp ? "Message omp…" : "Message Codex…")}
               sendable={!!ready && !this.panel && (!this.answerTarget || isOmp) && !this.draft.completing} onEdit={e => { this.draft.nativeEdit(e); this.render(); }}
               onUndo={() => { this.draft.undo(); this.render(); }} onFocus={() => this.focusComposer()}
-              onSend={e => { if (this.draft.text !== e.text) this.draft.set(e.text); void this.send(); }} />
+              onSend={e => {
+                // omp already has the ordered native edit events. A stale send
+                // after the button consumed the draft must not put the text back.
+                if (isOmp && (c.ompSession !== omp || this.draft.text !== e.text)) return;
+                if (this.draft.text !== e.text) this.draft.set(e.text);
+                void this.send();
+              }} />
           </row>
           <row key="bar" role="omp.composer.bar" aria={this.t(isOmp ? "omp composer controls" : "Codex composer controls")} gap="sm" align="center" wrap>
             <row key="settings" role="ct.composer.settings" gap="xs" align="center" grow={1}>
-              {isOmp ? <text key="omp-model" role="ct.omp.model" text={[displayModel, c.ompThinking].filter(Boolean).join(' · ')} /> : <>
               <row key="model" role="omp.composer.model" gap="xs" align="center" title={this.t("Switch model · Ctrl+Shift+P")}
                 onClick={() => this.openPanel('models')}>
-                <icon name="model" /><text wrap="none" text={displayModel} title={displayModel} /><icon name="chev" />
+                <icon name="model" /><text role={isOmp ? 'ct.omp.model' : undefined} wrap="none" text={displayModel} title={displayModel} /><icon name="chev" />
               </row>
               <row key="effort" role="omp.composer.effort" gap="xs" align="center" title={this.t("Reasoning effort")}
                 onClick={() => this.openPanel('effort')}>
-                <effort level={c.effort} /><text wrap="none" text={this.t(c.effort)} />
+                {isOmp ? <icon name="brain" /> : <effort level={c.effort} />}
+                <text wrap="none" text={this.t(isOmp ? c.ompThinking || 'default' : c.effort)} />
               </row>
-              </>}
             </row>
             <row key="actions" role="ct.composer.actions" gap="xs" align="center">
               <icon key="new" name="plus" title={this.t("New session")} aria={this.t("New session")}
                 onClick={() => this.action(() => this.chooseNewSession())} />
               <icon key="history" name="history" title={this.t("Sessions · Ctrl+L")} aria={this.t("Sessions")} onClick={() => this.openPanel('history')} />
               <icon key="more" name="more" title={this.t("More actions")} aria={this.t("More actions")} onClick={() => this.openPanel('menu')} />
-              {!isOmp && c.activeTurn && !this.answerTarget && <html.button key="mode" role="ct.composer.mode"
+              {c.activeTurn && !this.answerTarget && (!isOmp || !c.requests.length) && <html.button key="mode" role="ct.composer.mode"
                 aria={this.t(`Send mode: ${this.sendMode === 'steer' ? 'Steer' : 'Queue'}`)} title={this.t("Choose how to send while running")}
                 attrs={{ 'aria-haspopup': 'dialog', 'aria-expanded': this.panel === 'send-mode' }}
                 onClick={() => this.openPanel('send-mode')}>
@@ -1282,13 +1342,21 @@ export class NativeUI {
 
   private pickerItems(): PickerItem[] {
     const c = this.c;
+    const omp = c.ompSession;
+    const catalog = this.ompPicker?.session === omp ? this.ompPicker : undefined;
+    if (this.ompPicker && !catalog) return [];
     let items: PickerItem[];
     switch (this.panel) {
-      case 'skills': items = c.skills.items.map(s => ({ id: s.path, label: `$${s.name}`,
+      case 'skills': items = omp ? omp.commands.filter(command => command.source === 'skill' && command.name.startsWith('skill:'))
+        .map(command => ({ id: command.name, label: '/' + command.name, detail: command.description, icon: 'file' }))
+        : c.skills.items.map(s => ({ id: s.path, label: `$${s.name}`,
         detail: `${s.path} · ${s.description}`, title: s.path, icon: 'file' })); break;
       case 'history': items = [...c.ompRows.filter(row => !row.archived).map(row => ({ id: 'omp:' + row.id, label: this.t(row.title), detail: 'omp', icon: 'app-omp' })), ...c.threads.filter(t => t.id !== this.retiredChief).map(t => ({ id: t.id, label: t.name || t.preview || this.t("New session"),
         detail: this.shortPath(t.cwd), icon: 'message', facts: { updated: new Date(t.updatedAt * 1000).toLocaleDateString(c.preferences.language === 'zh-CN' ? 'zh-CN' : 'en-US') } }))]; break;
-      case 'models': items = c.models.map(m => ({ id: m.model, label: m.displayName, detail: m.description,
+      case 'models': items = omp ? (catalog?.models ?? []).map(m => {
+        const id = ompModelId(m);
+        return { id, label: m.name || id, detail: id, icon: 'model', badges: omp.model === id ? [{ text: this.t("Current"), tone: 'accent' }] : undefined };
+      }) : c.models.map(m => ({ id: m.model, label: m.displayName, detail: m.description,
         icon: 'model', badges: c.model === m.model ? [{ text: this.t("Current"), tone: 'accent' }] : undefined })); break;
       case 'default-model': items = [
         { id: 'codex-default', label: this.t("Use Codex default"), detail: this.t("Follow the model configured in Codex."), icon: 'settings',
@@ -1298,7 +1366,9 @@ export class NativeUI {
       ]; break;
       case 'language': items = [{ id: 'en', label: 'English' }, { id: 'zh-CN', label: '简体中文' }]; break;
       case 'folders': items = this.folderBrowser.items; break;
-      case 'effort': items = (c.models.find(m => m.model === c.model)?.supportedReasoningEfforts ?? []).map(o => ({
+      case 'effort': items = omp ? (catalog?.levels ?? []).map(level => ({ id: level, label: this.t(level), icon: 'brain',
+        badges: omp.thinking === level ? [{ text: this.t("Current"), tone: 'accent' }] : undefined }))
+        : (c.models.find(m => m.model === c.model)?.supportedReasoningEfforts ?? []).map(o => ({
         id: o.reasoningEffort, label: this.t(o.reasoningEffort), detail: o.description, icon: 'brain',
         badges: c.effort === o.reasoningEffort ? [{ text: this.t("Current"), tone: 'accent' }] : undefined })); break;
       case 'send-mode': items = [
@@ -1325,7 +1395,7 @@ export class NativeUI {
       ];
     }
     if (c.engine === 'omp' && this.panel === 'menu')
-      items = items.filter(item => !['skills', 'workspace', 'attach', 'models', 'default-model', 'effort'].includes(item.id));
+      items = items.filter(item => !['workspace', 'attach', 'default-model'].includes(item.id));
     const query = this.dialogDraft.text.toLowerCase().trim();
     return query ? items.filter(i => `${i.label} ${i.detail ?? ''}`.toLowerCase().includes(query)) : items;
   }
@@ -1333,23 +1403,30 @@ export class NativeUI {
   private renderPicker() {
     const items = this.pickerItems();
     const folders = this.panel === 'folders', defaults = this.panel === 'default-model';
-    const error = defaults ? this.preferenceError : folders ? this.folderBrowser.error : this.panel === 'skills' ? this.c.skills.error : '';
+    const native = this.ompPicker;
+    const stale = native && native.session !== this.c.ompSession;
+    const error = stale ? 'The selected session changed. Reopen the picker.' : native ? native.error
+      : defaults ? this.preferenceError : folders ? this.folderBrowser.error : this.panel === 'skills' ? this.c.skills.error : '';
+    const skillsLoading = this.panel === 'skills' && (native ? native.loading : this.c.skills.loading);
+    const loading = native?.loading || skillsLoading || (this.historyLoading && this.panel === 'history')
+      || (folders && this.folderBrowser.loading) || (defaults && this.preferenceSaving);
     if (!items.some(i => i.id === this.pickerSelected)) this.pickerSelected = items[0]?.id ?? '';
     return <picker key="panel" size="md" layout="rows" preview="none" title={this.panelTitle()}
       subtitle={defaults ? this.t("Saved for new sessions in every workspace. Existing sessions keep their model.") : folders ? this.folderBrowser.directory : undefined}
       icon={folders ? 'folder-open' : defaults || this.panel === 'models' ? 'model' : this.panel === 'history' ? 'history' : 'search'}
       query={this.dialogDraft.text} cursor={this.dialogDraft.cursor} placeholder={this.t("Type to filter…")} focus="list"
-      items={items} selected={this.pickerSelected} empty={folders ? this.t("No folders here") : this.t("No matches")}
-      state={(this.panel === 'skills' && this.c.skills.loading) || (this.historyLoading && this.panel === 'history') || (folders && this.folderBrowser.loading) || (defaults && this.preferenceSaving) ? 'loading' : error ? 'error' : 'ready'}
-      message={error || undefined}
-      current={this.panel === 'language' ? [this.c.preferences.language] : this.panel === 'models' ? [this.c.model] : this.panel === 'effort' ? [this.c.effort]
+      items={items} selected={this.pickerSelected} empty={folders ? this.t("No folders here")
+        : this.panel === 'skills' && native && !this.dialogDraft.text.trim() ? this.t("No omp skill commands available. Check omp skill settings.") : this.t("No matches")}
+      state={loading ? 'loading' : error ? 'error' : 'ready'}
+      message={error ? this.t(error) : undefined}
+      current={this.panel === 'language' ? [this.c.preferences.language] : this.panel === 'models' ? [this.c.model] : this.panel === 'effort' ? [this.c.ompThinking ?? this.c.effort]
         : defaults ? [this.c.newSessionModel ?? 'codex-default'] : this.panel === 'send-mode' ? [this.sendMode] : this.panel === 'history' ? [this.c.sessionKey ?? ''] : []}
       actions={[
         { id: 'confirm', label: folders ? this.t("Open folder") : defaults ? this.t("Set default") : this.panel === 'history' ? this.t("Resume") : this.t("Select"), keys: ['enter'], primary: !folders,
-          disabled: !items.length || (defaults && this.preferenceSaving) || (folders && this.folderBrowser.loading) || undefined },
+          disabled: !items.length || loading || undefined },
         ...(folders ? [{ id: 'use-folder', label: this.t("Use this folder"), primary: true as const,
           disabled: this.folderBrowser.loading || !!this.folderBrowser.error || undefined }] : []),
-        ...(this.panel === 'skills' ? [{ id: 'refresh-skills', label: this.t('Refresh skills'), disabled: this.c.skills.loading || undefined }] : []),
+        ...(this.panel === 'skills' ? [{ id: 'refresh-skills', label: this.t('Refresh skills'), disabled: skillsLoading || stale || undefined }] : []),
         ...(this.panel === 'history' ? [{ id: 'scope', label: this.allThreads ? this.t("All workspaces") : this.t("This workspace"), on: this.allThreads },
           ...(this.c.threadsCursor ? [{ id: 'more', label: this.t("Load more") }] : [])] : []),
         { id: 'close', label: this.t("Close"), keys: ['esc'], end: true },
@@ -1357,7 +1434,11 @@ export class NativeUI {
       onSelect={e => { this.pickerSelected = e.item; this.render(); }}
       onActivate={e => { this.pickerSelected = e.item; this.activatePicker(); }}
       onAction={{ confirm: () => this.activatePicker(), close: () => this.closePanel(),
-        'refresh-skills': () => this.action(async () => { await this.c.skills.list(); }),
+        'refresh-skills': () => {
+          if (this.panel !== 'skills' || skillsLoading || stale) return;
+          if (native) { this.loadOmpPicker(native.session, 'skills'); this.render(); }
+          else this.action(async () => { await this.c.skills.list(); });
+        },
         'use-folder': () => this.useFolder(),
         scope: () => { this.allThreads = !this.allThreads; this.action(() => this.c.listThreads(this.allThreads)); },
         more: () => this.action(() => this.c.listThreads(this.allThreads, true)) }}
@@ -1369,6 +1450,15 @@ export class NativeUI {
     const id = this.pickerSelected;
     if (!id) return;
     if (this.panel === 'skills') {
+      const native = this.ompPicker;
+      if (native) {
+        if (native.session !== this.c.ompSession || native.loading || !native.session.commands.some(c => c.source === 'skill' && c.name === id)) return;
+        const draft = this.draft.text;
+        if (draft.trimStart().startsWith('/')) {
+          native.error = 'Edit the existing slash command before inserting an omp skill.'; this.render(); return;
+        }
+        this.draft.set('/' + id + ' ' + draft); this.closePanel(); return;
+      }
       const skill = this.c.skills.items.find(s => s.path === id);
       if (!skill || this.c.skills.loading) return;
       const selected = { type: 'skill' as const, name: skill.name, path: skill.path };
@@ -1386,8 +1476,7 @@ export class NativeUI {
     });
     else if (this.panel === 'default-model') this.action(() => this.saveDefaultModel(id));
     else if (this.panel === 'folders') { if (!this.folderBrowser.loading) this.action(() => this.readFolders(id)); }
-    else if (this.panel === 'models') this.action(async () => { this.c.chooseModel(id); this.closePanel(); });
-    else if (this.panel === 'effort') this.action(async () => { this.c.chooseEffort(id as ReasoningEffort); this.closePanel(); });
+    else if (this.panel === 'models' || this.panel === 'effort') this.applyModelPicker(this.panel, id);
     else if (this.panel === 'send-mode' && (id === 'steer' || id === 'queue')) { this.sendMode = id; this.closePanel(); }
     else if (id === 'new') this.action(async () => { this.closePanel(); await this.chooseNewSession(); });
     else if (id === 'editing') { this.draft.setVim(!this.draft.vim); this.closePanel(); }
@@ -1396,6 +1485,26 @@ export class NativeUI {
       this.c.setNotifications(!this.c.notifications); this.completion = undefined; this.closePanel();
     }
     else this.openPanel(id as NonNullable<NativeUI['panel']>);
+  }
+
+  private applyModelPicker(panel: 'models' | 'effort', id: string) {
+    const picker = this.ompPicker, target = this.modelPickerTarget, dialog = this.dialogDraft;
+    if (!target || picker?.loading || (picker && !this.pickerItems().some(item => item.id === id))) return;
+    if (picker) { picker.loading = true; picker.error = ''; this.render(); }
+    this.action(async () => {
+      const current = () => this.panel === panel && this.dialogDraft === dialog && this.c.commandTarget === target;
+      try {
+        if (panel === 'models') await this.c.chooseModel(id, target);
+        else await this.c.chooseEffort(id, target);
+        if (current()) this.closePanel();
+      } catch (error) {
+        if (picker && current()) picker.error = (error as Error).message;
+        else target.notice((error as Error).message, true);
+      } finally {
+        if (picker) picker.loading = false;
+        if (current()) this.render();
+      }
+    });
   }
 
   private panelTitle() {
@@ -1432,14 +1541,22 @@ export class NativeUI {
           onUndo={() => { this.dialogDraft.undo(); this.render(); }} onFocus={() => { this.focused = 'layer.panel.body.field'; this.surface.focus(this.focused); }} />
         {this.button('Attach image', () => this.action(() => this.confirmPath()), 'ct-primary')}
       </>;
-      case 'details': if (c.engine === 'omp') return <>
-        <text text={`omp · ${c.sessionId}`} /><text text={[c.model, c.ompThinking].filter(Boolean).join(' · ')} />
-        <text text={c.cwd} />{c.notices.map(notice => <text key={notice.id} text={notice.text} />)}
+      case 'details': if (c.engine === 'omp') return <col role="ct.omp.details" gap="sm">
+        <text key="session" text={`omp · ${c.sessionId}`} /><text key="model" text={[c.model, c.ompThinking].filter(Boolean).join(' · ')} />
+        <text key="path" text={c.cwd} />{c.notices.map(notice => <text key={`notice-${notice.id}`} text={this.t(notice.text)} />)}
+        {this.button('Choose model', () => this.openModelPicker('models'))}
+        {this.button('Reasoning effort', () => this.openModelPicker('effort'))}
         {this.button('Close · Esc', () => this.closePanel())}
-      </>; else return <SessionDetails c={c} chooseModel={() => this.openModelPicker('models')}
+      </col>; else return <SessionDetails c={c} chooseModel={() => this.openModelPicker('models')}
         chooseEffort={() => this.openModelPicker('effort')} chooseDefault={() => this.openModelPicker('default-model')} close={() => this.closePanel()} />;
       case 'diff': return <diff text={c.diff} mode="unified" />;
-      case 'help': return <md text={commandHelp(false, this.c.preferences.language).split("\n").map(line => "- " + line).join("\n") + "\n\n" + this.t("**Keyboard shortcuts**\n\n- Ctrl+A / Ctrl+E — Start / end of line\n- Ctrl+B / Ctrl+F — Move left / right\n- Ctrl+P / Ctrl+N — Move up / down\n- Option+Left / Right — Move by word\n- Ctrl+H / Ctrl+D — Delete backward / forward\n- Ctrl+U / Ctrl+K / Ctrl+W — Delete to line start / end / previous word\n- Ctrl+Y / Option+Y — Restore deleted text / cycle earlier deletions\n- Command+A — Select all\n- Command+Z / Command+Shift+Z — Undo / redo\n- Enter — Send message\n- Shift+Enter — New line\n- Command+, — Tern terminal settings\n- Tab — Complete file paths\n- Command+V — Paste text, files or images through Tern\n- Ctrl+V — Paste from the system clipboard\n- Ctrl+Shift+N — New session\n- Ctrl+L — Resume session\n- Ctrl+Shift+P — Select model\n- Ctrl+Shift+R — Reload window without stopping tasks\n- Ctrl+C — Stop the current turn; quit when idle\n- Ctrl+Q — Quit\n- Esc — Close a panel\n\nUse **New session** above the sidebar list to start a conversation in the current folder. Other sessions keep their tasks and drafts.\n\nWhile Codex is working, choose **Steer** to add input to the current turn, or **Queue** to save it for the next turn. A stop or error pauses the local queue.\n\nPaste an image to see a thumbnail before sending. Click it to preview; use × to remove it. Image file paths and **Attach image** in the actions menu also work. Copy a PDF or another document in Finder and paste it to insert a Markdown file link.\n\nThis prototype does not support complex MCP forms, secure input, voice, or desktop host tools.")} />;
+      case 'help': return <md text={commandHelp(false, c.preferences.language, c.ompSession?.commands).split('\n').map(line => '- ' + line).join('\n')
+        + '\n\n' + this.t("**Keyboard shortcuts**\n\n- Ctrl+A / Ctrl+E — Start / end of line\n- Ctrl+B / Ctrl+F — Move left / right\n- Ctrl+P / Ctrl+N — Move up / down\n- Option+Left / Right — Move by word\n- Ctrl+H / Ctrl+D — Delete backward / forward\n- Ctrl+U / Ctrl+K / Ctrl+W — Delete to line start / end / previous word\n- Ctrl+Y / Option+Y — Restore deleted text / cycle earlier deletions\n- Command+A — Select all\n- Command+Z / Command+Shift+Z — Undo / redo\n- Enter — Send message\n- Shift+Enter — New line\n- Command+, — Tern terminal settings\n- Tab — Complete file paths\n- Command+V — Paste text, files or images through Tern\n- Ctrl+V — Paste from the system clipboard\n- Ctrl+Shift+N — New session\n- Ctrl+L — Resume session\n- Ctrl+Shift+P — Select model\n- Ctrl+Shift+R — Reload window without stopping tasks\n- Ctrl+C — Stop the current turn; quit when idle\n- Ctrl+Q — Quit\n- Esc — Close a panel")
+        + '\n\n' + this.t(c.ompSession ? 'Use /model provider/model to change this omp session. /skills lists /skill:name commands. Other omp commands may require the omp terminal UI.'
+          : 'While Codex is working, choose **Steer** to add input to the current turn, or **Queue** to save it for the next turn. A stop or error pauses the local queue.')
+        + (c.ompSession ? '\n\n' + this.t('While omp is working, choose **Steer** to add input at the next available point, or **Queue** to send a follow-up after the current work finishes.') : '')
+        + '\n\n' + this.t('Use **New session** above the sidebar list to start a conversation in the current folder. Other sessions keep their tasks and drafts.')
+        + (c.ompSession ? '' : '\n\n' + this.t('Paste an image to see a thumbnail before sending. Click it to preview; use × to remove it. Image file paths and **Attach image** in the actions menu also work. Copy a PDF or another document in Finder and paste it to insert a Markdown file link.'))} />;
       default: return null;
     }
   }
@@ -1558,7 +1675,13 @@ export class NativeUI {
   }
 
   async send() {
-    if (this.chiefGuard && this.c.engine !== 'omp' && this.c.thread?.id === await this.chiefGuard.id()) { this.c.notice(reservedMessage, true); return; }
+    const target = this.c.commandTarget, composer = this.composer, threadId = this.c.sessionKey;
+    if (this.chiefGuard && this.c.engine !== 'omp') {
+      const revision = this.draft.revision;
+      const chief = await this.chiefGuard.id();
+      if (target !== this.c.commandTarget || composer !== this.composer || this.draft.revision !== revision) return;
+      if (this.c.thread?.id === chief) { this.c.notice(reservedMessage, true); return; }
+    }
     if (this.pasting || this.resolvingSkills || this.panel) return;
     const text = this.draft.submittedText;
     if (this.answerTarget) {
@@ -1567,19 +1690,32 @@ export class NativeUI {
       else if (r && text.trim()) r.answers[this.answerTarget.questionId] = [text];
       this.finishAnswer(); this.render(); return;
     }
-    const command = parseCommand(text, this.images);
+    const omp = this.c.ompSession;
+    const command = parseCommand(text, this.images, false, omp?.commands);
     if (command.kind === 'error') { this.c.notice(this.t(command.message), true); return; }
     if (command.kind === 'command') {
-      if (this.c.engine === 'omp' && ['skills', 'model'].includes(command.name)) {
-        this.c.notice('This command is available for Codex sessions.', true); return;
+      if ((this.navigating || this.c.selecting) && !['help', 'language', 'exit'].includes(command.name)) {
+        target.notice('Wait for the session to finish opening.', true); return;
       }
       if (command.name === 'language' && command.args && !isLanguage(command.args)) {
         this.c.notice('Usage: /language [en|zh-CN]', true); return;
       }
-      if (command.name === 'model' && command.args && !this.c.models.some(m => !m.hidden && m.model === command.args)) {
+      if (!omp && command.name === 'model' && command.args && !this.c.models.some(m => !m.hidden && m.model === command.args)) {
         this.c.notice(this.t('Choose an available model.'), true); return;
       }
-      const composer = this.composer, input = composer.take(); this.syncComposer();
+      if (omp && command.args && (command.name === 'model' || command.name === 'effort')) {
+        const draft = this.draft, revision = draft.revision;
+        try {
+          if (command.name === 'model') await this.c.chooseModel(command.args, target);
+          else await this.c.chooseEffort(command.args, target);
+          if (composer.draft === draft && draft.revision === revision) {
+            composer.take(); draft.addHistory(text);
+          }
+        } catch (error) { target.notice((error as Error).message, true); }
+        if (threadId) this.saveComposer(threadId, composer);
+        this.render(); return;
+      }
+      const input = composer.take(); this.syncComposer();
       try {
         switch (command.name) {
           case 'exit': await this.close(); return;
@@ -1588,10 +1724,12 @@ export class NativeUI {
             if (!await this.newSession()) throw new Error('Could not create a session.'); break;
           case 'resume':
             if (!command.args) this.openPanel('history');
-            else if (this.c.engine === 'omp') await this.openOmp(command.args);
+            else if (command.args.startsWith('omp:')) await this.openOmp(command.args.slice(4));
+            else if (omp) await this.openOmp(command.args);
             else if (!await this.openSession(command.args)) throw new Error('This session is unavailable.');
             break;
-          case 'model': if (command.args) this.c.chooseModel(command.args); else this.openPanel('models'); break;
+          case 'model': if (command.args) await this.c.chooseModel(command.args, target); else this.openPanel('models'); break;
+          case 'effort': this.openPanel('effort'); break;
           case 'status': this.openPanel('details'); break;
           case 'stop': await this.c.stop(); break;
           case 'language':
@@ -1601,14 +1739,24 @@ export class NativeUI {
           case 'skills': this.openPanel('skills', command.args); break;
         }
         input.draft.addHistory(text);
-      } catch (error) { composer.restore(input); this.c.notice(this.t((error as Error).message), true); }
+      } catch (error) {
+        if (!composer.restore(input)) composer.draft.set([text, composer.draft.text].filter(Boolean).join('\n\n'));
+        if (threadId) this.saveComposer(threadId, composer);
+        target.notice((error as Error).message, true);
+      }
       this.render(); return;
     }
     if (!text.trim() && !this.images.length) return;
     if (!this.c.sessionReady) { this.c.notice('Reconnect and open this session before sending.'); return; }
-    if (this.c.operation || this.navigating || (this.c.engine === 'omp' && (this.c.busy || this.c.requests.length))) return;
+    if (this.c.operation || this.navigating || (omp && this.c.requests.length)) {
+      if (omp?.requests.length) target.notice('Answer the pending omp request before sending a message.', true);
+      return;
+    }
+    if (this.c.activeTurn && command.kind === 'omp' && command.source === 'extension') {
+      target.notice('Run this omp extension command after the current turn finishes.', true);
+      return;
+    }
     if (this.c.unconfirmed.length) { this.c.notice('Check the unconfirmed message before sending again.'); return; }
-    const composer = this.composer, threadId = this.c.sessionKey;
     if (this.c.engine !== 'omp' && skillNames(text).length) {
       const revision = this.draft.revision, cwd = this.c.cwd;
       this.resolvingSkills = true;
@@ -1629,10 +1777,13 @@ export class NativeUI {
     }
     catch (e) {
       if (!isRpcOutcomeUnknown(e) && !composer.restore(input)) {
-        if (threadId?.startsWith('omp:')) composer.draft.set([input.text, composer.draft.text].filter(Boolean).join('\n\n'));
+        if (omp) input.draft.set([input.text, input.draft.text].filter(Boolean).join('\n\n'));
         else this.c.preserveInput(threadId, input.text, input.images, input.skills);
       }
-      if (threadId) this.saveComposer(threadId, composer);
+      if (threadId) {
+        const saved = composer === this.composer ? this.savedDraft : this.sessionDrafts.get(threadId)?.savedDraft;
+        this.saveComposer(threadId, composer, omp ? saved : null);
+      }
       this.c.sessionNotice(threadId, e instanceof Error ? e.message : String(e), true);
     }
     this.render(); this.focusComposer();
@@ -1682,14 +1833,14 @@ export class NativeUI {
     }
     if (key.ctrl && key.shift && !key.alt && !key.meta && key.name === 'n') { this.action(() => this.c.engine === 'omp' ? this.chooseNewSession() : this.newSession()); return true; }
     if (key.ctrl && key.name === 'l') { this.openPanel('history'); return true; }
-    if (this.c.engine !== 'omp' && key.ctrl && key.shift && !key.alt && !key.meta && key.name === 'p') { this.openPanel('models'); return true; }
+    if (key.ctrl && key.shift && !key.alt && !key.meta && key.name === 'p') { this.openPanel('models'); return true; }
     if (key.name === 'enter' && !key.shift && !key.alt && !this.draft.completing) void this.send();
     else if (key.name === 'paste') this.pasteText(key.text ?? '');
     else {
       const completing = this.draft.completing;
       this.draft.key(key); this.render();
       if (completing && key.name === 'enter' && !key.shift && !key.alt && !this.answerTarget
-        && !this.draft.completing && parseCommand(this.draft.submittedText, this.images).kind === 'command') void this.send();
+        && !this.draft.completing && parseCommand(this.draft.submittedText, this.images, false, this.c.ompSession?.commands).kind === 'command') void this.send();
     }
     return true;
   }

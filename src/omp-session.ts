@@ -5,7 +5,8 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FileLock } from '@oh-my-pi/pi-natives';
-import { Conversation, type PendingRequest } from './conversation';
+import { Conversation, type PendingRequest, type QueuedInput } from './conversation';
+import { ompCommandCatalog, parseCommand, type OmpCommand } from './commands';
 import type { Turn } from './generated/v2/Turn';
 import type { ThreadItem } from './generated/v2/ThreadItem';
 import type { UserInput } from './generated/v2/UserInput';
@@ -31,10 +32,46 @@ function ompExecutable() {
     ?? findExecutable('omp') ?? findExecutable(join(homedir(), '.local/bin/omp'));
 }
 
-type Record = { id: string; cwd: string; file: string; title: string; updatedAt: number };
+type SessionRecord = { id: string; cwd: string; file: string; title: string; updatedAt: number };
 type Flags = { pinned?: boolean; archived?: boolean };
-type Entry = Record & Flags;
-type State = { sessionId: string; sessionFile: string; sessionName?: string; model?: { id: string; provider: string }; thinkingLevel?: string };
+type Entry = SessionRecord & Flags & { hasPendingInput?: boolean };
+export type OmpModel = { id: string; provider: string; name?: string };
+export const ompModelId = (model: OmpModel) => `${model.provider}/${model.id}`;
+type QueueKind = 'steering' | 'followUp';
+export type OmpQueueRow = { id: string; text: string; kind: QueueKind };
+type QueueSnapshot = Record<QueueKind, string[]>;
+type State = { sessionId: string; sessionFile: string; sessionName?: string; model?: OmpModel; thinkingLevel?: string;
+  queuedMessages?: QueueSnapshot; queuedMessageCount?: number };
+type PendingInput = { queue: QueuedInput[]; unconfirmed: QueuedInput[]; inflight?: QueuedInput };
+type RestoredQueue = Record<QueueKind, { text: string; images?: unknown[] }[]> & { truncated?: boolean; imagesDropped?: boolean };
+type PromptResult = { id?: string; agentInvoked?: boolean; status?: string; error?: string | { message?: string }; sessionSettled?: boolean };
+type OmpPrompt = { input: QueuedInput; turn?: string; acknowledged?: boolean; result?: PromptResult;
+  stopped?: Promise<RestoredQueue | undefined>; copiesAlreadyQueued: number };
+const queueKinds: readonly QueueKind[] = ['steering', 'followUp'];
+const unsupported = (error: unknown) => error instanceof Error && /^unknown command(?:\b|:)/i.test(error.message);
+
+function queueSnapshot(value: unknown): value is QueueSnapshot {
+  const snapshot = value as QueueSnapshot | undefined;
+  return !!snapshot && queueKinds.every(kind => Array.isArray(snapshot[kind]) && snapshot[kind].every(text => typeof text === 'string'));
+}
+
+async function readPending(path: string): Promise<PendingInput | undefined> {
+  let saved: PendingInput;
+  try { saved = JSON.parse(await readFile(path, 'utf8')); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  const valid = (row: QueuedInput) => typeof row?.id === 'string' && typeof row.text === 'string' && Array.isArray(row.images)
+    && row.images.every(image => typeof image === 'string');
+  if (!Array.isArray(saved?.queue) || !saved.queue.every(valid) || !Array.isArray(saved.unconfirmed) || !saved.unconfirmed.every(valid)
+    || (saved.inflight !== undefined && !valid(saved.inflight))) throw new Error('Could not read saved omp input.');
+  return saved;
+}
+
+function isOmpModel(value: any): value is OmpModel {
+  return typeof value?.id === 'string' && !!value.id && typeof value.provider === 'string' && !!value.provider;
+}
 type Block = { type: string; text?: string; id?: string; name?: string; arguments?: unknown };
 type Message = { role: string; content?: string | Block[]; timestamp?: number; stopReason?: string; errorMessage?: string; toolCallId?: string; isError?: boolean };
 
@@ -80,14 +117,17 @@ export class OmpProject {
 
   private index(id: string) { return join(this.root, 'index', id + '.json'); }
   private flags(id: string) { return join(this.root, 'flags', id + '.json'); }
+  private pending(id: string) { return join(this.root, 'pending', id + '.json'); }
   private lockPath(id: string) { return join(this.root, 'locks', id + '.lock'); }
 
   private async read(id: string) {
     if (!safeId.test(id)) return;
-    const record = await json<Record>(this.index(id));
+    const record = await json<SessionRecord>(this.index(id));
     if (!record || record.id !== id || record.cwd !== this.cwd || !await this.validFile(record.file)) return;
-    const flags = await json<Flags>(this.flags(id));
-    return { ...record, pinned: flags?.pinned === true, archived: flags?.archived === true };
+    const [flags, hasPendingInput] = await Promise.all([json<Flags>(this.flags(id)),
+      readPending(this.pending(id)).then(pending => !!(pending?.queue.length || pending?.unconfirmed.length || pending?.inflight), () => true)]);
+    return { ...record, pinned: flags?.pinned === true, archived: flags?.archived === true,
+      hasPendingInput };
   }
 
   private async validFile(file: unknown): Promise<boolean> {
@@ -120,10 +160,10 @@ export class OmpProject {
   }
 
   find(id: string) { return this.live.get(id); }
-  get hasWork() { return [...this.live.values()].some(session => session.busy || session.requests.length || session.unconfirmed.length); }
+  get hasWork() { return [...this.live.values()].some(session => session.busy || session.requests.length || session.hasPendingInput); }
   canArchive(id: string) {
-    const live = this.live.get(id);
-    return this.entries.has(id) && !this.entries.get(id)?.archived && !live?.busy && !live?.requests.length && !live?.unconfirmed.length;
+    const entry = this.entries.get(id), live = this.live.get(id);
+    return !!entry && !entry.archived && (live ? !live.busy && !live.requests.length && !live.hasPendingInput : !entry.hasPendingInput);
   }
 
   setFlags(id: string, change: Flags | 'toggle-pin') {
@@ -147,6 +187,8 @@ export class OmpProject {
       const entry = await this.read(id);
       if (!entry) throw new Error('This omp session is unavailable in the current project.');
       if (change !== 'toggle-pin' && change.archived && !this.canArchive(id)) throw new Error('Finish the task and pending input before archiving this omp session.');
+      if (change !== 'toggle-pin' && change.archived && !live && entry.hasPendingInput)
+        throw new Error('Finish the task and pending input before archiving this omp session.');
       if (entry.archived && (change === 'toggle-pin' || change.archived !== false)) throw new Error('Restore this omp session before changing it.');
       const flags = { pinned: entry.pinned === true, archived: entry.archived === true,
         ...(change === 'toggle-pin' ? { pinned: entry.pinned !== true } : change) };
@@ -173,7 +215,7 @@ export class OmpProject {
     if (previous) await this.writes;
     const executable = ompExecutable();
     if (!executable) throw new Error('omp was not found. Install it in Tern’s Agents settings or put omp on PATH.');
-    await Promise.all(['sessions', 'index', 'locks'].map(dir => mkdir(join(this.root, dir), { recursive: true, mode: 0o700 })));
+    await Promise.all(['sessions', 'index', 'locks', 'pending'].map(dir => mkdir(join(this.root, dir), { recursive: true, mode: 0o700 })));
     let lock = id ? FileLock.tryAcquire(this.lockPath(id)) : undefined;
     let rpc: OmpRpc | undefined;
     try {
@@ -210,7 +252,7 @@ export class OmpProject {
       const knownTitle = nativeTitle || savedTitle(record?.title);
       const update = () => this.enqueueWrite(async () => {
         const current = this.entries.get(state.sessionId);
-        const entry: Record = { id: state.sessionId, cwd: this.cwd, file: state.sessionFile,
+        const entry: SessionRecord = { id: state.sessionId, cwd: this.cwd, file: state.sessionFile,
           title: knownTitle || session.firstPrompt,
           updatedAt: Math.max(session.activityAt, current?.updatedAt ?? record?.updatedAt ?? 0) || Math.floor(Date.now() / 1000) };
         await writeOmpJson(this.index(entry.id), entry);
@@ -219,7 +261,9 @@ export class OmpProject {
         this.changed();
       });
       await session.hydrate(state);
-      if (previous) session.unconfirmed = [...previous.unconfirmed];
+      const pendingPath = this.pending(state.sessionId);
+      session.attachPending(previous?.pendingInput ?? await readPending(pendingPath),
+        saved => this.enqueueWrite(() => writeOmpJson(pendingPath, saved)));
       await update();
       session.on('change', this.changed);
       const persist = () => { void update().catch(error => session.notice(error.message, true)); };
@@ -252,9 +296,22 @@ export class OmpConversation extends Conversation {
   activityAt = 0;
   private modelName = '';
   thinking = '';
+  commands: readonly OmpCommand[] = [];
   private message?: { id: string; turnId: string };
   private closing?: Promise<void>;
   private promptTitle = '';
+  private persistPending?: (saved: PendingInput) => Promise<void>;
+  private ompQueueRevision = 0;
+  private queueEvents = false;
+  private queueRemoval = true;
+  private restoreOnStop = true;
+  private nativeStarted = false;
+  private admitting?: OmpPrompt;
+  private readonly prompts = new Map<string, OmpPrompt>();
+  queuedMessages: OmpQueueRow[] = [];
+  queuedMessageCount = 0;
+  queueTextAvailable = false;
+  nativeQueueError = '';
 
   constructor(codex: CodexRpc, cwd: string, private readonly native: OmpRpc) {
     super(codex, cwd);
@@ -262,6 +319,10 @@ export class OmpConversation extends Conversation {
     native.on('event', event => this.onEvent(event));
     native.on('disconnected', error => {
       this.connection = 'disconnected';
+      this.prompts.clear();
+      this.keepUnconfirmedQueue(this.queuedMessages);
+      this.queuedMessages = [];
+      this.queuedMessageCount = 0;
       this.finish('failed'); this.requests = [];
       if (!this.closing) this.notice(`omp disconnected: ${error.message}`, true);
       void this.close().catch(error => this.notice(error.message, true));
@@ -270,6 +331,22 @@ export class OmpConversation extends Conversation {
 
   override get model() { return this.modelName || 'omp'; }
   get firstPrompt() { return this.promptTitle; }
+  get canRemoveNativeQueued() { return this.queueRemoval; }
+  get hasPendingInput() { return !!(this.queue.length || this.unconfirmed.length || this.queuedMessageCount || this.queuedMessages.length); }
+  get pendingInput(): PendingInput {
+    return structuredClone({ queue: this.queue, unconfirmed: this.unconfirmed, inflight: this.inflight });
+  }
+
+  attachPending(saved: PendingInput | undefined, persist: (saved: PendingInput) => Promise<void>) {
+    this.persistPending = persist;
+    if (!saved) return;
+    this.queue = saved.queue.filter(input => input.id !== saved.inflight?.id);
+    this.unconfirmed = saved.inflight ? [...saved.unconfirmed, saved.inflight] : saved.unconfirmed;
+    this.queuePaused = !!this.queue.length;
+  }
+
+  private savePending() { return this.persistPending?.(this.pendingInput) ?? Promise.resolve(); }
+  private savePendingInBackground() { void this.savePending().catch(error => this.notice(error.message, true)); }
 
   private rememberFirstPrompt(message: Message) {
     if (this.promptTitle || message.role !== 'user') return;
@@ -279,15 +356,127 @@ export class OmpConversation extends Conversation {
 
   async hydrate(state: State) {
     this.id = state.sessionId;
-    if (state.model) this.modelName = `${state.model.provider}/${state.model.id}`;
-    this.thinking = state.thinkingLevel ?? '';
+    this.applyModelState(state);
+    this.applyQueueState(state);
     await this.refreshHistory();
     this.connection = 'ready';
     this.hydrated = true;
+    void this.refreshCommands().catch(() => { /* The skills picker can retry command discovery. */ });
+  }
+
+  private applyModelState(state: State) {
+    this.modelName = isOmpModel(state.model) ? ompModelId(state.model) : '';
+    this.thinking = state.thinkingLevel ?? '';
+  }
+
+  private applyQueueState(state: State) {
+    if (queueSnapshot(state.queuedMessages)) this.applyQueueSnapshot(state.queuedMessages);
+    else if (!this.queueTextAvailable && Number.isSafeInteger(state.queuedMessageCount))
+      this.queuedMessageCount = Math.max(0, state.queuedMessageCount!);
+  }
+
+  private applyQueueSnapshot(snapshot: QueueSnapshot) {
+    this.queueTextAvailable = true;
+    this.queuedMessages = queueKinds.flatMap(kind => {
+      const previous = new Map<string, OmpQueueRow[]>();
+      const remaining = new Map<string, number>();
+      for (const text of snapshot[kind]) remaining.set(text, (remaining.get(text) ?? 0) + 1);
+      for (const row of this.queuedMessages) if (row.kind === kind) {
+        const matches = previous.get(row.text);
+        if (matches) matches.push(row);
+        else previous.set(row.text, [row]);
+      }
+      // Delivery and deletion consume the first match. Its stale click must
+      // never address the next copy of identical text.
+      for (const [text, matches] of previous) matches.splice(0, Math.max(0, matches.length - (remaining.get(text) ?? 0)));
+      return snapshot[kind].map(text => previous.get(text)?.shift() ?? { id: randomUUID(), text, kind });
+    });
+    this.queuedMessageCount = this.queuedMessages.length;
+  }
+
+  async refreshNativeQueue() {
+    if (this.connection !== 'ready' || this.closing) return;
+    const revision = ++this.ompQueueRevision;
+    try {
+      const state: State = await this.native.request('get_state');
+      if (state?.sessionId !== this.id) throw new Error('omp did not confirm the current session.');
+      if (revision !== this.ompQueueRevision) return;
+      this.applyQueueState(state);
+      this.nativeQueueError = '';
+    } catch {
+      if (revision === this.ompQueueRevision && this.connection === 'ready')
+        this.nativeQueueError = 'Could not read the omp queue.';
+    } finally { this.changed(); }
+  }
+
+  private refreshQueueWithoutEvents() {
+    if (!this.queueEvents) void this.refreshNativeQueue();
+  }
+
+  async refreshCommands() {
+    const previous = this.commands;
+    const data = await this.native.request('get_available_commands');
+    if (this.commands === previous) {
+      this.commands = ompCommandCatalog(data?.commands);
+      this.changed();
+    }
+  }
+
+  async availableModels(): Promise<OmpModel[]> {
+    const data = await this.native.request('get_available_models');
+    if (!Array.isArray(data?.models)) throw new Error('omp did not return its model catalog.');
+    return data.models.filter(isOmpModel);
+  }
+
+  async availableThinking(): Promise<string[]> {
+    const data = await this.native.request('get_available_thinking_levels');
+    if (!Array.isArray(data?.levels) || !data.levels.every((level: unknown) => typeof level === 'string'))
+      throw new Error('omp did not return its reasoning levels.');
+    return data.levels;
+  }
+
+  async selectModel(id: string) {
+    const separator = id.indexOf('/');
+    if (separator <= 0 || separator === id.length - 1 || /\s/.test(id)) throw new Error('Usage: /model [provider/model]');
+    await this.updateModel(async () => {
+      const model = await this.native.request('set_model', { provider: id.slice(0, separator), modelId: id.slice(separator + 1) });
+      if (!isOmpModel(model)) throw new Error('omp did not confirm the selected model.');
+      this.modelName = ompModelId(model);
+      // A model switch can clamp the previous effort. Read the live level.
+      this.thinking = '';
+    });
+  }
+
+  async selectThinking(level: string) {
+    await this.updateModel(async () => {
+      if (!(await this.availableThinking()).includes(level)) throw new Error('Choose a reasoning level available for the current model.');
+      await this.native.request('set_thinking_level', { level });
+    });
+  }
+
+  private async updateModel(update: () => Promise<void>) {
+    if (this.connection !== 'ready' || this.closing) throw new Error('Reconnect and open this session before changing the model.');
+    if (this.busy || this.requests.length || this.unconfirmed.length) throw new Error('Model and effort can be changed after the current turn');
+    this.operation = 'Updating model…';
+    this.changed();
+    try {
+      await this.readModelState();
+      await update();
+      try { await this.readModelState(); }
+      catch (error) { this.notice((error as Error).message, true); }
+    } finally { this.operation = ''; this.changed(); }
+  }
+
+  private async readModelState() {
+    const state: State = await this.native.request('get_state');
+    if (state?.sessionId !== this.id) throw new Error('omp did not confirm the current session.');
+    this.applyModelState(state);
   }
 
   override async refreshHistory() {
+    if (this.connection === 'ready' && this.busy) throw new Error('Wait for the current operation to finish');
     const result = await this.native.request('get_messages') as { messages: Message[] };
+    if (this.connection === 'ready' && this.busy) throw new Error('Wait for the current operation to finish');
     if (!Array.isArray(result?.messages)) throw new Error('omp did not return its message history.');
     this.resetHistory();
     let turn: Turn | undefined;
@@ -320,6 +509,7 @@ export class OmpConversation extends Conversation {
     const turn = this.makeTurn();
     this.turns.set(turn.id, turn);
     this.activeTurn = turn.id;
+    this.nativeStarted = false;
     this.activityAt = Math.floor(Date.now() / 1000);
     this.changed();
     return turn.id;
@@ -337,6 +527,7 @@ export class OmpConversation extends Conversation {
     }
     this.endedTurns.add(turn.id);
     this.activeTurn = null; this.message = undefined; this.requests = [];
+    this.nativeStarted = false;
     this.changed();
     this.emit('settled');
   }
@@ -375,9 +566,30 @@ export class OmpConversation extends Conversation {
   }
 
   private onEvent(event: any) {
+    if (event.type === 'queue_update' && queueSnapshot(event)) {
+      this.queueEvents = true;
+      this.ompQueueRevision++;
+      this.applyQueueSnapshot(event);
+      this.nativeQueueError = '';
+      this.changed();
+      return;
+    }
+    if (event.type === 'available_commands_update' && Array.isArray(event.commands)) {
+      this.commands = ompCommandCatalog(event.commands); this.changed(); return;
+    }
+    if (event.type === 'thinking_level_changed' && typeof event.thinkingLevel === 'string') {
+      this.thinking = event.thinkingLevel; this.changed(); return;
+    }
+    if (event.type === 'command_output' && typeof event.text === 'string') { this.notice(event.text); return; }
     if (event.type === 'extension_error') { this.notice(event.error || event.message || 'omp extension error.', true); return; }
     if (event.type === 'extension_ui_request') { this.dialog(event); return; }
-    if (event.type === 'agent_start') { this.begin(); return; }
+    if (event.type === 'agent_start') { this.begin(); this.nativeStarted = true; return; }
+    if (event.type === 'prompt_result') { this.promptResult(event); return; }
+    if (event.type === 'session_settled') {
+      if (this.nativeStarted) this.settle();
+      this.refreshQueueWithoutEvents();
+      return;
+    }
     if (!this.activeTurn) return;
     const turn = this.activeTurn;
     switch (event.type) {
@@ -404,19 +616,54 @@ export class OmpConversation extends Conversation {
           event.type === 'tool_execution_end' ? event.isError ? 'failed' : 'completed' : 'inProgress',
           messageText((event.result ?? event.partialResult)?.content));
         break;
-      case 'prompt_result':
-        if (event.status === 'error' || event.status === 'failed' || event.error) {
-          this.notice(event.error?.message || event.error || 'omp could not complete the prompt.', true);
-          this.finish('failed');
-        } else if (event.sessionSettled || event.agentInvoked === false) {
-          if (event.status === 'aborted') this.finish('interrupted');
-          else this.settle();
-        }
+      case 'turn_end':
+        if (this.queuedMessageCount) this.refreshQueueWithoutEvents();
         return;
-      case 'session_settled': this.settle(); return;
       default: return;
     }
     this.changed();
+  }
+
+  private promptResult(event: PromptResult) {
+    const prompt = typeof event.id === 'string' ? this.prompts.get(event.id) : undefined;
+    if (prompt && !prompt.acknowledged) { prompt.result = event; return; }
+    if (event.id) this.prompts.delete(event.id);
+    const failed = event.status === 'error' || event.status === 'failed' || !!event.error;
+    if (failed) {
+      const message = typeof event.error === 'string' ? event.error : event.error?.message;
+      this.notice(message || 'omp could not complete the prompt.', true);
+      if (prompt && event.agentInvoked === false) this.keepUnconfirmed(prompt.input);
+    }
+    if (prompt?.stopped && event.status === 'aborted') {
+      // Stop can cancel input preprocessing before admission. Only a returned
+      // native entry beyond the existing copies can account for this send.
+      void prompt.stopped.then(restored => {
+        const returned = restored ? queueKinds.flatMap(kind => restored[kind]) : [];
+        if (returned.filter(entry => entry.text === prompt.input.text).length <= prompt.copiesAlreadyQueued)
+          this.keepUnconfirmed(prompt.input);
+      });
+    }
+    if (prompt?.turn && this.activeTurn === prompt.turn && !this.nativeStarted) {
+      if (failed) this.finish('failed');
+      else if (event.status === 'aborted') this.finish('interrupted');
+      else if (event.agentInvoked === false) this.settle();
+    } else if (event.sessionSettled && this.nativeStarted && (prompt?.turn === this.activeTurn || !prompt?.turn)) {
+      this.settle();
+    }
+  }
+
+  private keepUnconfirmed(input: QueuedInput) {
+    if (this.unconfirmed.some(row => row.id === input.id)) return;
+    this.unconfirmed.push({ ...input, nativeDelivery: true });
+    this.savePendingInBackground();
+    this.changed();
+  }
+
+  private keepUnconfirmedQueue(rows: readonly OmpQueueRow[]) {
+    const unknown = rows.filter(row => !this.unconfirmed.some(input => input.id === row.id));
+    if (!unknown.length) return;
+    this.unconfirmed.push(...unknown.map(({ id, text }) => ({ id, text, images: [], nativeDelivery: true })));
+    this.savePendingInBackground();
   }
 
   private settle() {
@@ -445,28 +692,147 @@ export class OmpConversation extends Conversation {
     this.requests = this.requests.filter(item => item !== request); this.changed();
   }
 
-  override async submit(text: string, images: string[] = []) {
+  override async submit(text: string, images: string[] = [], mode?: 'steer' | 'queue', queuedId?: string) {
     if (!text.trim() && !images.length) return;
     if (images.length) throw new Error('Use text or paste a file path in omp.');
-    if (this.busy || this.requests.length || this.unconfirmed.length) throw new Error('Wait for this omp turn to finish before sending.');
-    this.operation = 'Sending…';
-    this.begin();
+    if (this.connection !== 'ready' || this.closing) throw new Error('Reconnect and open this session before sending.');
+    if (this.operation || this.requests.length || this.unconfirmed.length || (this.activeTurn && !mode))
+      throw new Error('Wait for the current operation to finish');
+    const running = !!this.activeTurn;
+    const command = parseCommand(text, images, false, this.commands);
+    if (running && command.kind === 'omp' && command.source === 'extension')
+      throw new Error('Run this omp extension command after the current turn finishes.');
+    const message = command.kind === 'omp' ? command.text : text;
+    const operation = running ? mode === 'queue' ? 'Queuing…' : 'Steering…' : 'Sending…';
+    this.operation = operation;
+    const input = { id: queuedId ?? randomUUID(), text, images };
+    const prompt: OmpPrompt = { input,
+      copiesAlreadyQueued: this.queuedMessages.filter(row => row.text === message).length };
+    const requestId = randomUUID();
+    this.admitting = prompt;
+    this.prompts.set(requestId, prompt);
+    this.changed();
     try {
-      const receipt = await this.native.request('prompt', { message: text }, true);
-      if (receipt?.agentInvoked === false) this.settle();
+      if (queuedId) { this.inflight = input; await this.savePending(); }
+      if (!running) prompt.turn = this.begin();
+      const receipt = await this.native.request('prompt', {
+        message, ...(running ? { streamingBehavior: mode === 'queue' ? 'followUp' : 'steer' } : {}),
+      }, true, requestId);
+      prompt.acknowledged = true;
+      if (receipt?.agentInvoked === false) {
+        this.prompts.delete(requestId);
+        if (prompt.turn === this.activeTurn && !this.nativeStarted) this.settle();
+      }
+      if (prompt.result) this.promptResult(prompt.result);
+      if (queuedId) this.queue = this.queue.filter(row => row.id !== queuedId);
+      if (running) this.refreshQueueWithoutEvents();
+
     } catch (error) {
-      if (isRpcOutcomeUnknown(error)) this.unconfirmed.push({ id: randomUUID(), text, images: [], nativeDelivery: true });
-      this.finish('failed');
+      this.prompts.delete(requestId);
+      if (isRpcOutcomeUnknown(error)) {
+        if (queuedId) this.queue = this.queue.filter(row => row.id !== queuedId);
+        this.keepUnconfirmed(input);
+      }
+      if (prompt.turn === this.activeTurn && !this.nativeStarted) this.finish('failed');
       throw error;
-    } finally { this.operation = ''; this.changed(); }
+    } finally {
+      if (this.admitting === prompt) this.admitting = undefined;
+      if (queuedId) { this.inflight = undefined; this.savePendingInBackground(); }
+      if (this.operation === operation) this.operation = '';
+      this.queuePaused = !!this.queue.length;
+      this.changed();
+    }
+  }
+
+  async changeNativeQueue(id: string, action: 'start' | 'delete') {
+    if (action !== 'delete' || !this.queueRemoval) return;
+    if (this.operation || this.connection !== 'ready' || this.closing) return;
+    const row = this.queuedMessages.find(item => item.id === id);
+    if (!row || this.queuedMessages.find(item => item.kind === row.kind && item.text === row.text) !== row) return;
+    this.operation = 'Updating omp queue…';
+    this.changed();
+    try {
+      const result = await this.native.request('remove_queued_message', { message: row.text, queue: row.kind });
+      if (result?.removed !== true) this.notice('omp no longer has a removable copy of this queued message.');
+      await this.refreshNativeQueue();
+      if (result?.removed === true && this.queuedMessages.includes(row)) row.id = randomUUID();
+    } catch (error) {
+      if (!unsupported(error)) throw error;
+      this.queueRemoval = false;
+      this.notice('This omp version does not support removing individual queued messages.');
+    } finally {
+      if (this.operation === 'Updating omp queue…') this.operation = '';
+      this.changed();
+    }
+  }
+
+  async runLegacyQueue() {
+    if (this.busy || this.queuedMessageCount || this.unconfirmed.length) return;
+    const row = this.queue[0];
+    if (row) await this.submit(row.text, row.images, undefined, row.id);
+  }
+
+  override removeQueued(id: string) {
+    if (this.inflight?.id === id) return;
+    this.queue = this.queue.filter(row => row.id !== id);
+    this.queuePaused = !!this.queue.length;
+    this.savePendingInBackground();
+    this.changed();
+  }
+
+  override resolveUnconfirmed(id: string, retry = false) {
+    super.resolveUnconfirmed(id, retry);
+    this.savePendingInBackground();
+  }
+
+  private async abortOrRestore(): Promise<RestoredQueue | undefined> {
+    if (this.restoreOnStop) {
+      try {
+        const result: RestoredQueue = await this.native.request('abort_and_restore_queue');
+        if (!result || !queueKinds.every(kind => Array.isArray(result[kind])
+          && result[kind].every(entry => typeof entry?.text === 'string'))) throw new Error('omp did not confirm which queued messages were recovered.');
+        return result;
+      } catch (error) {
+        if (!unsupported(error)) throw error;
+        this.restoreOnStop = false;
+      }
+    }
+    await this.native.request('abort');
   }
 
   override async stop() {
     const turn = this.activeTurn;
-    if (!turn) return;
+    if (!turn || this.operation === 'Stopping…' || this.connection !== 'ready') return;
+    const admitting = this.admitting, previousOperation = this.operation;
+    const pending = this.queuedMessages;
     const running = this.turns.get(turn);
+    const previousStatus = running?.status;
     if (running) running.status = 'interrupted';
-    await this.native.request('abort');
+    this.operation = 'Stopping…';
+    this.changed();
+    const result = this.abortOrRestore();
+    if (admitting) admitting.stopped = result.catch(() => undefined);
+    try {
+      const restored = await result;
+      if (restored) {
+        const entries = queueKinds.flatMap(kind => restored[kind]);
+        if (entries.length) {
+          this.queue.push(...entries.map(({ text }) => ({ id: randomUUID(), text, images: [] })));
+          this.queuePaused = true;
+          await this.savePending();
+        }
+        if (restored.truncated || restored.imagesDropped || entries.some(entry => entry.images?.length))
+          this.notice('omp could not return all queued content as text.', true);
+      }
+      await this.refreshNativeQueue();
+    } catch (error) {
+      if (this.connection !== 'ready') this.keepUnconfirmedQueue(pending);
+      else if (this.activeTurn === turn && running?.status === 'interrupted' && previousStatus) running.status = previousStatus;
+      throw error;
+    } finally {
+      this.operation = admitting && this.admitting === admitting ? previousOperation : '';
+      this.changed();
+    }
   }
 
   close() {

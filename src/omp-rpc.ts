@@ -44,9 +44,8 @@ export class OmpRpc extends EventEmitter {
     if ((await this.ready).includes(2)) await this.request('negotiate_protocol', { protocolVersion: 2 });
   }
 
-  request(type: string, fields = {}, write = false): Promise<any> {
+  request(type: string, fields = {}, write = false, id = String(++this.sequence)): Promise<any> {
     if (this.failure) return Promise.reject(this.failure);
-    const id = String(++this.sequence);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.fail(`Timed out waiting for omp ${type}.`), 15000);
       this.pending.set(id, { resolve, reject, timer, write });

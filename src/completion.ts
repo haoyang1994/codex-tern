@@ -1,5 +1,5 @@
 import { CombinedAutocompleteProvider, type AutocompleteItem, type AutocompleteProvider } from '@oh-my-pi/pi-tui/autocomplete';
-import { commandCompletions } from './commands';
+import { commandCompletions, type OmpCommand } from './commands';
 import { skillPrefix, type SkillInput, type Skills } from './skills';
 import type { Language } from './i18n';
 
@@ -7,7 +7,7 @@ import type { Language } from './i18n';
 export class Completion extends CombinedAutocompleteProvider {
   private choices = new Map<string, SkillInput>();
   constructor(cwd: string, language: Language, private readonly skills?: Skills,
-    private readonly select?: (skill: SkillInput) => void) { super(commandCompletions(language), cwd); }
+    private readonly select?: (skill: SkillInput) => void, omp?: readonly OmpCommand[]) { super(commandCompletions(language, omp), cwd); }
   private async skillSuggestions(lines: string[], line: number, col: number, signal?: AbortSignal) {
     const prefix = skillPrefix((lines[line] ?? '').slice(0, col));
     if (!prefix || !this.skills) return undefined;

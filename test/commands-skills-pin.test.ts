@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { Session, Surface } from '@stencil-hq/tern';
-import { parseCommand, commandHelp, commandCompletions } from '../src/commands';
+import { parseCommand, commandHelp, commandCompletions, ompCommandCatalog } from '../src/commands';
 import { Controller } from '../src/controller';
 import { NativeUI } from '../src/ui';
 import { Draft } from '../src/draft';
@@ -17,6 +17,8 @@ import { Preferences } from '../src/preferences';
 import { RecoveryStore } from '../src/recovery';
 import { FolderSessions } from '../src/folder-sessions';
 import { CodexRpc, RpcOutcomeUnknown } from '../src/rpc';
+import type { OmpRpc } from '../src/omp-rpc';
+import { OmpConversation } from '../src/omp-session';
 import { validateResult } from '../src/protocol';
 
 const cwd = '/tmp';
@@ -65,6 +67,83 @@ test('shared command registry handles aliases and arguments while paths, attachm
   assert.deepEqual(parseCommand('/queue  exact text  ', [], true), { kind: 'command', name: 'queue', args: ' exact text  ' });
   assert.match(commandHelp(true), /\/reply/); assert.match(commandHelp(), /\/quit/);
   assert.ok(commandCompletions('zh-CN').some(c => c.name === 'skills' && c.description === '技能'));
+});
+
+test('omp slash routing advertises executable metadata, reserves local names and preserves native arguments', () => {
+  const catalog = ompCommandCatalog([
+    { name: 'model', source: 'builtin' }, { name: 'session', source: 'builtin' },
+    { name: 'retry', source: 'builtin' }, { name: 'skill:demo', source: 'skill' },
+    { name: 'qa:ext', source: 'extension', aliases: ['other-name', 'help'] },
+    { name: 'qa-template', source: 'file' }, { name: '', source: 'extension' },
+  ]);
+  const parse = (text: string) => parseCommand(text, [], false, catalog);
+  assert.deepEqual(parse('/model qa/nested/fixture'), { kind: 'command', name: 'model', args: 'qa/nested/fixture' });
+  assert.deepEqual(parse('/help'), { kind: 'command', name: 'help', args: '' });
+  assert.deepEqual(parse('  /other-name\t"two words"\nnext'), { kind: 'omp', text: '/qa:ext "two words"\nnext', source: 'extension' });
+  assert.deepEqual(parse('/skill:demo more'), { kind: 'omp', text: '/skill:demo more', source: 'skill' });
+  for (const command of ['/retry', '/session', '/vibe', '/unknown:command', '/stop\nmore'])
+    assert.equal(parse(command).kind, 'error', command);
+  assert.equal(parse('/tmp/fixture').kind, 'text');
+  const help = commandHelp(false, 'en', catalog);
+  assert.match(help, /\/model \[provider\/model\]/);
+  assert.match(help, /\/skill:demo/);
+  assert.match(help, /\/qa-template/);
+  assert.doesNotMatch(help, /\/session|\/retry/);
+  assert.equal(commandCompletions('en', catalog).find(c => c.name === 'qa:ext')?.aliases?.join(), 'other-name');
+});
+
+test('omp model commands use the captured native session and retain rejected or concurrently edited drafts', async t => {
+  const { ui, c, calls } = setup(); t.after(() => ui.close());
+  const makeSession = async (sessionId: string) => {
+    const backend = new EventEmitter();
+    const current = { sessionId, sessionFile: '/tmp/' + sessionId, model: { provider: 'qa', id: 'a' }, thinkingLevel: 'off' };
+    const set = deferred();
+    const requests: { type: string; fields?: { provider: string; modelId: string } }[] = [];
+    Object.assign(backend, { request: async (type: string, fields?: { provider: string; modelId: string }) => {
+      requests.push({ type, fields });
+      if (type === 'get_available_commands') return { commands: [] };
+      if (type === 'get_messages') return { messages: [] };
+      if (type === 'get_state') return { ...current };
+      if (type === 'get_available_models') return { models: [current.model] };
+      if (type === 'set_model' && fields) {
+        if (fields.modelId === 'missing') throw new Error('Model not found: qa/missing');
+        await set.promise;
+        current.model = { provider: fields.provider, id: fields.modelId }; current.thinkingLevel = 'low';
+        return current.model;
+      }
+      throw new Error('Unexpected request ' + type);
+    } });
+    const session = new OmpConversation(c.rpc, cwd, backend as unknown as OmpRpc);
+    await session.hydrate(current);
+    return { session, requests, set };
+  };
+  const a = await makeSession('a'), b = await makeSession('b');
+  const state = c as unknown as { omp: OmpConversation; navigation: string };
+  state.omp = a.session;
+  (ui as any).syncComposer();
+  state.navigation = 'Starting omp…';
+  ui.draft.set('/model qa/b'); await ui.send();
+  assert.equal(ui.draft.text, '/model qa/b');
+  assert.ok(!a.requests.some(r => r.type === 'set_model'));
+  state.navigation = '';
+  ui.draft.set('/model qa/missing'); await ui.send();
+  assert.equal(ui.draft.text, '/model qa/missing');
+  assert.equal(a.session.model, 'qa/a');
+  ui.draft.set('/model qa/nested/b'); const switching = ui.send(); await tick();
+  assert.equal(a.session.model, 'qa/a');
+  assert.deepEqual(a.requests.at(-1), { type: 'set_model', fields: { provider: 'qa', modelId: 'nested/b' } });
+  ui.draft.set('Original session new draft');
+  state.omp = b.session; (ui as any).syncComposer();
+  ui.draft.set('Other session draft');
+  a.set.resolve(undefined); await switching;
+  assert.equal(a.session.model, 'qa/nested/b');
+  assert.equal(a.session.thinking, 'low');
+  assert.equal(b.session.model, 'qa/a');
+  assert.equal(ui.draft.text, 'Other session draft');
+  assert.throws(() => c.chooseModel('qa/c', a.session), /selected session changed/);
+  assert.ok(!b.requests.some(r => r.type === 'set_model') && !calls.some(r => r.method.startsWith('turn/')));
+  state.omp = a.session; (ui as any).syncComposer();
+  assert.equal(ui.draft.text, 'Original session new draft');
 });
 
 test('native commands open existing panels, choose language/model and stop without model input', async t => {

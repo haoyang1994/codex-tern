@@ -4,6 +4,10 @@ Notable changes, newest first. This log starts with the update below.
 
 ## 2026-11-30
 
+### Added
+
+- Use the shared Steer / Queue selector to send to a running omp session. Its native queue shows pending messages and supports removal. Stop saves the text omp returns for manual recovery.
+
 ### Changed
 
 - Move pin, unpin and archive actions for Codex and omp sessions into the session context menu.
@@ -12,6 +16,12 @@ Notable changes, newest first. This log starts with the update below.
 ### Fixed
 
 - Show the first accepted omp prompt as the session title while a reply or tool is still running. Reopening an older unnamed session can recover its title from its saved messages.
+
+## 2026-11-28
+
+### Fixed
+
+- omp sessions can change models and reasoning effort from the composer or slash commands. Help, completion and the skills picker use the active engine.
 
 ## 2026-11-27
 
